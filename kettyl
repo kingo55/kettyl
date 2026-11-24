@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 import plistlib
 import os
 from pathlib import Path
+import re
 import select
 import subprocess
 import sys
@@ -17,6 +18,13 @@ import time
 
 DEFAULTS = {'seconds': '1500', 'sound': 'yes', 'reminders': '2', 'interval': '30', 'log_sessions': 'yes'}
 CONFIG = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'kettyl/config.ini'
+
+
+def terminal_text(text):
+    # Keep normal Unicode (including emoji joiners), but never emit terminal controls,
+    # surrogate-escaped bytes, line separators or directional controls verbatim.
+    return re.sub(r'[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff]',
+                  lambda match: ascii(match[0])[1:-1], text)
 
 
 def settings():
@@ -87,8 +95,7 @@ function run() {
     return app
 
 
-def notify(message, sound):
-    print(f'\033[7m{message}\033[0m' if sys.stdout.isatty() else message, flush=True)
+def desktop_notify(message, sound):
     if sys.platform == 'darwin':
         command = ['open', '-n', '-W', '-a', notification_app(), '--args',
                    'sound' if sound else 'silent', message]
@@ -96,7 +103,8 @@ def notify(message, sound):
         command = ['notify-send', '-h', 'string:sound-name:bell' if sound else 'boolean:suppress-sound:true', 'kettyl', message]
     else:
         raise ValueError('desktop notifications require macOS or Linux')
-    subprocess.run(command, check=True)
+    # The helper may echo its arguments on error; report failures ourselves.
+    subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 MENU_SCRIPT = r'''
@@ -334,6 +342,19 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
     actions = []
     terminal = sys.stdout.isatty()
     interactive = sys.stdin.isatty()
+    desktop_enabled = True
+
+    def notify(message):
+        nonlocal desktop_enabled
+        display = terminal_text(message)
+        print(f'\033[7m{display}\033[0m' if terminal else display, flush=True)
+        if desktop_enabled:
+            try:
+                desktop_notify(message, sound)
+            except (OSError, subprocess.CalledProcessError) as error:
+                desktop_enabled = False
+                print(f'kettyl: desktop notifications disabled for this session: {terminal_text(str(error))}',
+                      file=sys.stderr)
 
     def label():
         return name or 'Focus session'
@@ -359,7 +380,7 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
                 if logging and not (menu and menu.active):
                     log_session(name, started, ended, seconds, elapsed, status)
                     logging = False
-                notify(f'{label()} complete.', sound)
+                notify(f'{label()} complete.')
                 if interactive and (reminders or (menu and menu.active)):
                     print('Press Enter to dismiss reminders.', flush=True)
 
@@ -402,7 +423,7 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
             else:
                 reminder_at = completed + next_reminder * interval
                 if next_reminder <= reminders and now >= reminder_at:
-                    notify(f'Reminder {next_reminder}/{reminders}: {label()} complete.', sound)
+                    notify(f'Reminder {next_reminder}/{reminders}: {label()} complete.')
                     next_reminder += 1
                     continue
                 hold = 30 if menu and menu.active else 0
@@ -435,7 +456,11 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
 
 
 def main():
-    cli = argparse.ArgumentParser(description='Foreground focus timer', epilog=f'Configuration: {CONFIG}')
+    class Parser(argparse.ArgumentParser):
+        def error(self, message):
+            super().error(terminal_text(message))
+
+    cli = Parser(description='Foreground focus timer', epilog=f'Configuration: {CONFIG}')
     def duration(value):
         units = {'s': 1, 'm': 60, 'h': 3600}
         suffix = value[-1:].lower()
@@ -457,7 +482,7 @@ def main():
         preview = finish_preview(name or 'Focus session', started + seconds)
     except (ValueError, OverflowError, OSError):
         cli.error('duration exceeds the supported finish date')
-    print(f'{preview} ({seconds}s)', flush=True)
+    print(f'{terminal_text(preview)} ({seconds}s)', flush=True)
     with menu_status(not args.no_menu) as menu:
         run_session(name, started, seconds, preview, sound, reminders, interval, logging, menu)
 
@@ -472,7 +497,7 @@ def log_session(name, started, ended, seconds, elapsed, status):
         with open(root / 'sessions.jsonl', 'ab', opener=lambda p, f: os.open(p, f, 0o600)) as f:
             f.write((json.dumps(record) + '\n').encode())
     except OSError as error:
-        print(f'kettyl: could not log session: {error}', file=sys.stderr)
+        print(f'kettyl: could not log session: {terminal_text(str(error))}', file=sys.stderr)
 
 
 if __name__ == '__main__':
@@ -482,4 +507,4 @@ if __name__ == '__main__':
         print('\nCancelled.', file=sys.stderr)
         sys.exit(130)
     except (ValueError, OSError, configparser.Error, subprocess.CalledProcessError) as error:
-        sys.exit(f'kettyl: {error}')
+        sys.exit(f'kettyl: {terminal_text(str(error))}')

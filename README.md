@@ -1,27 +1,42 @@
 # kettyl
 
-A foreground focus timer for macOS (Python 3.8+) or Linux (also requires `notify-send` and a desktop notification service).
+A focus timer you start in Terminal and glance at in the macOS menu bar. The kettle’s ring fills as you work; when time is up, you can put it away or give yourself five more minutes.
 
-Run `./kettyl` for the configured duration, `./kettyl 5m` for five minutes, or `./kettyl 90` for 90 seconds. Durations accept whole numbers with an optional `s`, `m`, or `h` suffix. For a command on your PATH, copy the executable into a PATH directory, e.g. `install -m 755 kettyl ~/.local/bin/kettyl` if that directory exists and is on your PATH.
+![Illustrated guide to the macOS kettle ring and the actions available during a countdown and at Done](assets/session-guide.svg)
 
-Name a session with `./kettyl 15m "Review PR"`. The terminal shows the estimated local finish time. On macOS, a ring fills clockwise around the kettle as the countdown progresses. The menu bar shows time remaining and a dot if the session has a label. Hover for the label and finish time, or click the kettle to also see exact elapsed and total time for the current countdown. Adding time increases the total; restarting or resuming after **Done** starts a new progress ring without erasing logged work.
+## Install and start
 
-The kettle menu has these controls:
+You need Python 3.8 or later. Open Terminal in the directory containing `kettyl` and run:
 
-- **+5 min / +10 min:** Add time to the countdown, or resume a finished session for that long.
-- **Start Over:** Reset the countdown to its original duration without losing time already worked.
-- **Edit Label…:** Rename the session, or clear the field and save to remove the label and dot.
-- **End Timer:** Stop a running session early and log it as cancelled. After completion, **Dismiss** closes the session and logs it as completed.
+```sh
+./install.sh
+kettyl 15m "Review PR"
+```
 
-Sessions are logged locally to `~/.local/state/kettyl/sessions.jsonl` (or `$XDG_STATE_HOME/kettyl/sessions.jsonl`). Each JSON line records the final label, UTC start/end timestamps, original planned seconds, accumulated active seconds, and whether the session completed or was cancelled. Extensions and restarts stay in one entry; time spent waiting at **Done** does not count. Set `log_sessions = no` under `[timer]` to disable history.
+The installer creates `~/.local/bin` if needed and copies `kettyl` there. No `sudo` is needed, and it doesn’t change your shell settings. If it prints a `PATH` hint, run the suggested `export` before starting the timer. Prefer not to install? Run `./kettyl 15m "Review PR"` directly from the checkout.
 
-With sound enabled, kettyl plays a short Pop at 5, 4, 3, 2, and 1 seconds remaining on macOS. Linux uses the interactive terminal bell. Set `sound = no` to mute both countdown cues and notification sounds.
+Terminal prints the estimated finish time and counts down. Leave it running. The menu bar shows the time remaining and a dot for a named session; hover for the label and finish time, or click for elapsed and total time.
 
-Ctrl-C cancels a running timer. At completion kettyl requests a desktop notification and, by default, sends two reminders 30 seconds apart. On macOS, **Done** stays in the menu bar for at least 30 seconds, or until the last reminder if that is later. Resume the session to stop those reminders, or dismiss it from the menu or by pressing Enter in the terminal. The finished session is logged when it closes. Use `--no-menu` for terminal-only controls without the extra 30-second window. Notification permissions, Focus settings and desktop sound policy control actual delivery.
+Run `kettyl` without arguments for the default 25 minutes. Durations are whole numbers: `90` or `90s` for seconds, `5m` for minutes, `1h` for an hour.
 
-On macOS, completion and reminders come from a local `kettyl.app` helper with the kettle icon. Allow notifications for **kettyl** when prompted; its permission is separate from Script Editor’s.
+**Try notifications without waiting:** run `kettyl 0`. On macOS, kettyl creates a local `kettyl.app` notification helper. Allow notifications for **kettyl** when prompted, not Script Editor. If no banner appears, check **System Settings → Notifications → kettyl** and your Focus settings. A failed helper or delivery command produces one warning per session; terminal reminders, menu controls and logging still work.
 
-To customize, create `~/.config/kettyl/config.ini` (or `$XDG_CONFIG_HOME/kettyl/config.ini`). All keys are optional. Built-in settings:
+## Running and finishing
+
+| Control | What it does |
+| --- | --- |
+| **+5 min / +10 min** | Extend the countdown, or resume from **Done** for that long. |
+| **Start Over** | Restart at the original duration without erasing work already logged in this session. |
+| **Edit Label…** | Rename the session; save an empty field to clear the label. |
+| **End Timer** / **Dismiss** | Cancel a running session, or close a completed one. |
+
+Ctrl-C cancels a running timer. At zero, kettyl prints a completion message and requests a notification. By default it repeats the alert twice, 30 seconds apart. The menu stays at **Done** for 30 seconds or until the last reminder, whichever is later, unless you resume or dismiss it. Press Enter in Terminal to dismiss. Use `--no-menu` to skip the menu and its extra holding time, not the alerts.
+
+**Linux (best effort):** use the same commands in a terminal. There is no menu bar kettle. Desktop alerts need `notify-send` and a running desktop notification service.
+
+## Settings and history
+
+Create `~/.config/kettyl/config.ini` to change the defaults (`$XDG_CONFIG_HOME/kettyl/config.ini` if set). All keys are optional:
 
 ```ini
 [timer]
@@ -29,6 +44,25 @@ seconds = 1500
 sound = yes
 reminders = 2
 interval = 30
+log_sessions = yes
 ```
 
-Set `reminders = 0` for a single alert or `sound = no` for quiet notifications. The interval is in seconds. Try `./kettyl 0` to check notification permissions without waiting.
+`interval` is seconds between reminders; `reminders = 0` keeps only the completion alert. With sound on, the final five seconds each get a Pop on macOS or an interactive terminal bell on Linux. `sound = no` mutes the countdown and requests silent notifications.
+
+History is local: `~/.local/state/kettyl/sessions.jsonl` (or `$XDG_STATE_HOME/kettyl/sessions.jsonl`). Each line records the final label, UTC start/end times, original planned seconds, accumulated active seconds and completed/cancelled status. Extensions and restarts share one entry; waiting at **Done** doesn’t count. Terminal output escapes control characters in labels without changing the saved label. Set `log_sessions = no` to stop writing new entries.
+
+## Uninstall
+
+Stop the timer, then run `rm "$HOME/.local/bin/kettyl"` to remove the installed command. If you ran it directly from the checkout, there’s no separate command to uninstall.
+
+**Optional local cleanup:** remove `~/Library/Application Support/kettyl` to discard the macOS helper. Delete the config file only if you want to reset your preferences, and the history file only if you want to erase your saved sessions. Removing the executable alone leaves these files intact.
+
+## Contributing
+
+From the repository root, run `./kettyl 5s "Test session"` to try the countdown, then `python3 -m unittest -v test_kettyl` to run the regression tests. No installation is needed.
+
+For notification bugs, include your OS and Python versions, the command and relevant timer settings (replace private labels), and any terminal warning. Say whether completion and reminders appeared in Terminal, whether a banner or sound arrived, and whether `./kettyl 0 --no-menu` behaved differently. On macOS, include kettyl’s notification permission and Focus status; on Linux, note your desktop environment and whether `notify-send` works separately.
+
+## License
+
+kettyl is licensed under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`).
