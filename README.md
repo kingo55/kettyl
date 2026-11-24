@@ -4,7 +4,7 @@ A foreground focus timer for macOS (Python 3.8+) or Linux (also requires `notify
 
 Run `./kettyl` for the configured duration, `./kettyl 5m` for five minutes, or `./kettyl 90` for 90 seconds. Durations accept whole numbers with an optional `s`, `m`, or `h` suffix. For a command on your PATH, copy the executable into a PATH directory, e.g. `install -m 755 kettyl ~/.local/bin/kettyl` if that directory exists and is on your PATH.
 
-Name a session with `./kettyl 15m "Review PR"`. The terminal shows the estimated local finish time. On macOS, the menu bar shows a kettle, the remaining time, and a dot if the session has a label. Hover over or click the kettle for the label and finish time.
+Name a session with `./kettyl 15m "Review PR"`. The terminal shows the estimated local finish time. On macOS, a ring fills clockwise around the kettle as the countdown progresses. The menu bar shows time remaining and a dot if the session has a label. Hover for the label and finish time, or click the kettle to also see exact elapsed and total time for the current countdown. Adding time increases the total; restarting or resuming after **Done** starts a new progress ring without erasing logged work.
 
 The kettle menu has these controls:
 
