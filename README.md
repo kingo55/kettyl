@@ -1,8 +1,8 @@
 # kettyl
 
-A focus timer you start in Terminal and glance at in the macOS menu bar. The kettle’s ring fills as you work; when time is up, you can put it away or give yourself five more minutes.
+![kettyl — Start in Terminal. Keep time in the menu bar. Example: kettyl 15m "Review PR".](assets/kettyl-hero.svg)
 
-![Illustrated guide to the macOS kettle ring and the actions available during a countdown and at Done](assets/session-guide.svg)
+kettyl is a focus timer for the macOS menu bar. Start a session in Terminal, glance at the kettle’s ring to see how far along you are, and add five more minutes if you need them.
 
 ## Install and start
 
