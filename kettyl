@@ -1,0 +1,453 @@
+#!/usr/bin/env python3
+from contextlib import contextmanager
+import argparse
+import configparser
+import json
+import math
+from datetime import datetime, timezone
+import plistlib
+import os
+from pathlib import Path
+import select
+import subprocess
+import sys
+import tempfile
+import time
+
+
+DEFAULTS = {'seconds': '1500', 'sound': 'yes', 'reminders': '2', 'interval': '30', 'log_sessions': 'yes'}
+CONFIG = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'kettyl/config.ini'
+
+
+def settings():
+    parser = configparser.ConfigParser(interpolation=None)
+    parser['timer'] = DEFAULTS
+    try:
+        with CONFIG.open() as f:
+            parser.read_file(f)
+    except FileNotFoundError:
+        pass
+    cfg = parser['timer']
+    unknown = set(cfg) - DEFAULTS.keys()
+    if unknown or parser.sections() != ['timer']:
+        raise ValueError(f'unexpected config section or keys in {CONFIG}')
+    seconds, reminders, interval = (cfg.getint(k) for k in ('seconds', 'reminders', 'interval'))
+    if min(seconds, reminders) < 0 or interval < 1:
+        raise ValueError('seconds/reminders must be nonnegative; interval must be positive')
+    return seconds, cfg.getboolean('sound'), reminders, interval, cfg.getboolean('log_sessions')
+
+
+KETTLE_ART = '''<g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M9 8V7a5 5 0 0 1 10 0v4"/>
+  <path d="M8 11h10c1.7 2.5 2.6 5.2 2.3 7.5-.2 1.5-1.5 2.5-3 2.5H9c-2.2 0-3.7-1.6-3.7-4L1.8 10l4.3 1.6 1 2.2Z" fill="currentColor"/>
+  <path d="M9 8.5h8m-5-2h2"/>
+</g>'''
+
+
+def notification_app():
+    root = Path.home() / 'Library/Application Support/kettyl/notifier-v4'
+    app = root / 'kettyl.app'
+    if app.is_dir():
+        return app
+    root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        stage = Path(tmp) / app.name
+        script = '''ObjC.import("Foundation")
+function run() {
+    const args = ObjC.deepUnwrap($.NSProcessInfo.processInfo.arguments)
+    const options = {withTitle: "kettyl"}
+    if (args[args.length-2] === "sound") options.soundName = "Glass"
+    const app = Application.currentApplication()
+    app.includeStandardAdditions = true
+    app.displayNotification(args[args.length-1], options)
+}'''
+        subprocess.run(['osacompile', '-l', 'JavaScript', '-o', stage, '-e', script], check=True)
+        contents = stage / 'Contents'
+        info = contents / 'Info.plist'
+        metadata = plistlib.loads(info.read_bytes())
+        metadata.pop('CFBundleIconName', None)  # Don't prefer the stock applet asset.
+        metadata.update(CFBundleIdentifier='local.kettyl.notifications', CFBundleName='kettyl',
+                        CFBundleIconFile='applet.icns', LSUIElement=True)
+        info.write_bytes(plistlib.dumps(metadata))
+        svg = Path(tmp) / 'kettle.svg'
+        svg.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 30 30">'
+                       '<rect width="30" height="30" rx="6" fill="#215854"/>'
+                       '<g transform="translate(3 3)">' + KETTLE_ART.replace('currentColor', '#fff3d5') + '</g></svg>')
+        # Replace the applet's canonical icon too; leave no stock icon catalog
+        # for clients that resolve artwork independently of CFBundleIconFile.
+        (contents / 'Resources/Assets.car').unlink(missing_ok=True)
+        subprocess.run(['sips', '-s', 'format', 'icns', svg, '--out',
+                        contents / 'Resources/applet.icns'], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(['codesign', '--force', '--sign', '-', stage], check=True)
+        try:
+            stage.rename(app)
+        except OSError:
+            if not app.is_dir():
+                raise
+    return app
+
+
+def notify(message, sound):
+    print(f'\033[7m{message}\033[0m' if sys.stdout.isatty() else message, flush=True)
+    if sys.platform == 'darwin':
+        command = ['open', '-n', '-W', '-a', notification_app(), '--args',
+                   'sound' if sound else 'silent', message]
+    elif sys.platform.startswith('linux'):
+        command = ['notify-send', '-h', 'string:sound-name:bell' if sound else 'boolean:suppress-sound:true', 'kettyl', message]
+    else:
+        raise ValueError('desktop notifications require macOS or Linux')
+    subprocess.run(command, check=True)
+
+
+MENU_SCRIPT = r'''
+ObjC.import('AppKit')
+ObjC.import('unistd')
+function run(args) {
+    const app = $.NSApplication.sharedApplication
+    app.setActivationPolicy($.NSApplicationActivationPolicyAccessory)
+    const item = $.NSStatusBar.systemStatusBar.statusItemWithLength(-1)
+    // Template artwork: macOS supplies the color for the current menu bar.
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+      ''' + KETTLE_ART + r'''</svg>`
+    const data = $(svg).dataUsingEncoding($.NSUTF8StringEncoding)
+    const icon = $.NSImage.alloc.initWithData(data)
+    icon.size = $.NSMakeSize(19, 19)
+    icon.template = true
+    item.button.image = icon
+    item.button.imagePosition = $.NSImageLeft
+    const parent = Number(args[0])
+    const input = $.NSFileHandle.fileHandleWithStandardInput
+    const output = $.NSFileHandle.fileHandleWithStandardOutput
+    // Check pipe readiness on the countdown tick without blocking AppKit's run loop.
+    const stream = $.NSInputStream.inputStreamWithFileAtPath('/dev/fd/0')
+    stream.open
+    const menu = $.NSMenu.alloc.initWithTitle('kettyl')
+    menu.autoenablesItems = false
+    const info = menu.addItemWithTitleActionKeyEquivalent('Focus session', null, '')
+    info.enabled = false
+    menu.addItem($.NSMenuItem.separatorItem)
+    let state
+    let editor, field
+    let pending = ''
+
+    function send(action, name) {
+        output.writeData($(JSON.stringify({action, name}) + '\n').dataUsingEncoding($.NSUTF8StringEncoding))
+    }
+
+    function render() {
+        if ($.getppid() !== parent) app.terminate(null)
+        if (!state) return
+        const done = state.deadline === null
+        const left = done ? 0 : Math.max(0, Math.ceil(state.deadline - $.NSProcessInfo.processInfo.systemUptime))
+        const title = (done ? 'Done' : Math.floor(left / 60) + ':' + ('0' + left % 60).slice(-2)) +
+            (state.name ? ' •' : '')
+        if (ObjC.unwrap(item.button.title) !== title) item.button.title = title
+    }
+
+    function readState() {
+        if (!stream.hasBytesAvailable) return
+        const data = input.availableData
+        if (!data.length) {
+            app.terminate(null)
+            return
+        }
+        // Python sends ASCII JSON, so a read can split anywhere without splitting a code point.
+        const chunk = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding)
+        const lines = (pending + ObjC.unwrap(chunk)).split('\n')
+        pending = lines.pop()
+        if (lines.length) {
+            const wasDone = state && state.deadline === null
+            state = JSON.parse(lines[lines.length - 1])
+            const done = state.deadline === null
+            render()
+            item.button.toolTip = state.preview
+            info.title = state.preview
+            end.title = done ? 'Dismiss' : 'End Timer'
+            if (done !== wasDone) item.button.highlight(done)
+        }
+    }
+
+    function editLabel() {
+        if (!state) return
+        if (!editor) {
+            editor = $.NSPanel.alloc.initWithContentRectStyleMaskBackingDefer(
+                $.NSMakeRect(0, 0, 340, 92), $.NSWindowStyleMaskTitled | $.NSWindowStyleMaskClosable,
+                $.NSBackingStoreBuffered, false)
+            editor.title = 'Edit session label'
+            editor.releasedWhenClosed = false
+            field = $.NSTextField.alloc.initWithFrame($.NSMakeRect(16, 52, 308, 24))
+            field.placeholderString = 'Optional session label'
+            field.target = target
+            field.action = 'saveLabel:'
+            editor.contentView.addSubview(field)
+            editor.initialFirstResponder = field
+            const cancel = $.NSButton.buttonWithTitleTargetAction('Cancel', target, 'cancelEdit:')
+            cancel.frame = $.NSMakeRect(164, 12, 80, 32)
+            cancel.keyEquivalent = '\u001b'
+            editor.contentView.addSubview(cancel)
+            const save = $.NSButton.buttonWithTitleTargetAction('Save', target, 'saveLabel:')
+            save.frame = $.NSMakeRect(244, 12, 80, 32)
+            editor.defaultButtonCell = save.cell
+            editor.contentView.addSubview(save)
+        }
+        const reopening = !editor.isVisible
+        if (reopening) {
+            field.stringValue = state.name || ''
+            editor.center
+        }
+        app.activateIgnoringOtherApps(true)
+        editor.makeKeyAndOrderFront(null)
+        if (reopening) editor.makeFirstResponder(field)
+    }
+
+    function closeEditor() {
+        editor.makeFirstResponder(editor)
+        editor.orderOut(null)
+    }
+
+    ObjC.registerSubclass({
+        name: 'KettylMenu',
+        methods: {
+            'tick:': {types: ['void', ['id']], implementation: () => {
+                readState()
+                render()
+            }},
+            'extendFive:': {types: ['void', ['id']], implementation: () => send('extend5')},
+            'extendTen:': {types: ['void', ['id']], implementation: () => send('extend10')},
+            'restart:': {types: ['void', ['id']], implementation: () => send('restart')},
+            'end:': {types: ['void', ['id']], implementation: () => send('end')},
+            'edit:': {types: ['void', ['id']], implementation: editLabel},
+            'cancelEdit:': {types: ['void', ['id']], implementation: closeEditor},
+            'saveLabel:': {types: ['void', ['id']], implementation: () => {
+                closeEditor()
+                send('label', ObjC.unwrap(field.stringValue))
+            }},
+            'editAfterMenu:': {types: ['void', ['id']], implementation: () => {
+                target.performSelectorWithObjectAfterDelay('edit:', null, 0)
+            }}
+        }
+    })
+    const target = $.KettylMenu.alloc.init
+    function addItem(title, action) {
+        const entry = menu.addItemWithTitleActionKeyEquivalent(title, action, '')
+        entry.target = target
+        return entry
+    }
+    addItem('+5 min', 'extendFive:')
+    addItem('+10 min', 'extendTen:')
+    addItem('Start Over', 'restart:')
+    addItem('Edit Label…', 'editAfterMenu:')
+    menu.addItem($.NSMenuItem.separatorItem)
+    const end = addItem('End Timer', 'end:')
+    item.menu = menu
+    const timer = $.NSTimer.timerWithTimeIntervalTargetSelectorUserInfoRepeats(0.25, target, 'tick:', null, true)
+    $.NSRunLoop.mainRunLoop.addTimerForMode(timer, $.NSRunLoopCommonModes)
+    app.run
+}
+'''
+
+
+class MenuStatus:
+    def __init__(self, process):
+        self.process = process
+        self.active = True
+        self.pending = b''
+
+    def publish(self, name, deadline, preview):
+        if self.active:
+            update = json.dumps(dict(name=name, deadline=deadline, preview=preview)).encode('ascii')
+            try:
+                self.process.stdin.write(update + b'\n')
+            except BrokenPipeError:
+                self.active = False
+
+    def actions(self):
+        chunk = os.read(self.process.stdout.fileno(), 4096)
+        if not chunk:
+            self.active = False
+            return []
+        *lines, self.pending = (self.pending + chunk).split(b'\n')
+        return [json.loads(line) for line in lines]
+
+
+@contextmanager
+def menu_status(enabled):
+    if not enabled or sys.platform != 'darwin':
+        yield None
+        return
+    with subprocess.Popen(['osascript', '-l', 'JavaScript', '-e', MENU_SCRIPT, str(os.getpid())],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as process:
+        try:
+            yield MenuStatus(process)
+        finally:
+            process.terminate()
+
+
+def play_countdown_cue():
+    if sys.platform == 'darwin':
+        subprocess.Popen(['/usr/bin/afplay', '/System/Library/Sounds/Pop.aiff'])
+    elif sys.stdout.isatty():
+        print('\a', end='', flush=True)
+
+
+def finish_preview(label, finish):
+    return f'{label} — finishes at {datetime.fromtimestamp(finish):%X}'
+
+
+def run_session(name, started, seconds, preview, sound, reminders, interval, logging, menu):
+    segment_start = time.monotonic()
+    deadline = segment_start + seconds
+    elapsed = 0.0
+    completed = ended = None
+    status = next_reminder = previous_left = None
+    actions = []
+    terminal = sys.stdout.isatty()
+    interactive = sys.stdin.isatty()
+
+    def label():
+        return name or 'Focus session'
+
+    def publish():
+        if menu:
+            menu.publish(name, None if completed is not None else deadline, preview)
+
+    try:
+        publish()
+        while True:
+            now = time.monotonic()
+            if completed is None and now >= deadline:
+                elapsed += deadline - segment_start
+                completed, ended, status = now, time.time(), 'completed'
+                next_reminder = 1
+                preview = f'{label()} — complete'
+                if terminal and previous_left is not None:
+                    print('\r\033[K', end='')
+                previous_left = None
+                publish()
+                if logging and not (menu and menu.active):
+                    log_session(name, started, ended, seconds, elapsed, status)
+                    logging = False
+                notify(f'{label()} complete.', sound)
+                if interactive and (reminders or (menu and menu.active)):
+                    print('Press Enter to dismiss reminders.', flush=True)
+
+            for message in actions:
+                action = message['action']
+                if action == 'end':
+                    if completed is None:
+                        elapsed += now - segment_start
+                        ended, status = time.time(), 'cancelled'
+                        print(('\r\033[K' if terminal else '') + 'Timer ended.', flush=True)
+                    return
+                if action == 'label':
+                    name = message['name'].strip() or None
+                elif action in ('extend5', 'extend10', 'restart'):
+                    if completed is not None:
+                        segment_start = deadline = now
+                    elif action == 'restart':
+                        elapsed += now - segment_start
+                        segment_start = now
+                    deadline = (now + seconds if action == 'restart'
+                                else deadline + (300 if action == 'extend5' else 600))
+                    completed = ended = status = previous_left = None
+
+                if completed is None:
+                    preview = finish_preview(label(), time.time() + deadline - now)
+                else:
+                    preview = f'{label()} — complete'
+                publish()
+            actions = []
+
+            if completed is None:
+                left = max(1, math.ceil(deadline - now))
+                if left != previous_left:
+                    if sound and left <= 5:
+                        play_countdown_cue()
+                    if terminal:
+                        print(f'\r{left // 60:02}:{left % 60:02} remaining\033[K', end='', flush=True)
+                    previous_left = left
+                wake_at = deadline - (left - 1)
+            else:
+                reminder_at = completed + next_reminder * interval
+                if next_reminder <= reminders and now >= reminder_at:
+                    notify(f'Reminder {next_reminder}/{reminders}: {label()} complete.', sound)
+                    next_reminder += 1
+                    continue
+                hold = 30 if menu and menu.active else 0
+                close_at = completed + max(hold, reminders * interval)
+                if now >= close_at:
+                    return
+                wake_at = min(close_at, reminder_at) if next_reminder <= reminders else close_at
+
+            sources = [sys.stdin] if completed is not None and interactive else []
+            if menu and menu.active:
+                sources.append(menu.process.stdout)
+            delay = max(0, wake_at - time.monotonic())
+            if not sources:
+                time.sleep(delay)
+                continue
+            ready, _, _ = select.select(sources, [], [], delay)
+            if sys.stdin in ready:
+                sys.stdin.readline()
+                return
+            if ready:
+                actions = menu.actions()
+    except KeyboardInterrupt:
+        if completed is None:
+            elapsed += min(time.monotonic(), deadline) - segment_start
+            ended, status = time.time(), 'cancelled'
+        raise
+    finally:
+        if logging and status is not None:
+            log_session(name, started, ended, seconds, elapsed, status)
+
+
+def main():
+    cli = argparse.ArgumentParser(description='Foreground focus timer', epilog=f'Configuration: {CONFIG}')
+    def duration(value):
+        units = {'s': 1, 'm': 60, 'h': 3600}
+        suffix = value[-1:].lower()
+        number = value[:-1] if suffix in units else value
+        if not number.isascii() or not number.isdecimal():
+            raise argparse.ArgumentTypeError('use whole seconds or a duration like 30s, 5m, or 1h')
+        return int(number) * units.get(suffix, 1)
+
+    cli.add_argument('seconds', metavar='duration', type=duration, nargs='?',
+                     help='override configured duration, e.g. 90, 30s, 5m, or 1h')
+    cli.add_argument('name', nargs='?', help='session label, e.g. "Review PR"')
+    cli.add_argument('--no-menu', action='store_true', help='hide the macOS menu bar countdown')
+    args = cli.parse_args()
+    default, sound, reminders, interval, logging = settings()
+    seconds = default if args.seconds is None else args.seconds
+    started = time.time()
+    name = (args.name or '').strip() or None
+    try:
+        preview = finish_preview(name or 'Focus session', started + seconds)
+    except (ValueError, OverflowError, OSError):
+        cli.error('duration exceeds the supported finish date')
+    print(f'{preview} ({seconds}s)', flush=True)
+    with menu_status(not args.no_menu) as menu:
+        run_session(name, started, seconds, preview, sound, reminders, interval, logging, menu)
+
+
+def log_session(name, started, ended, seconds, elapsed, status):
+    root = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state') / 'kettyl'
+    record = dict(name=name, status=status, planned_seconds=seconds, elapsed_seconds=round(elapsed, 3),
+                  started_at=datetime.fromtimestamp(started, timezone.utc).isoformat(),
+                  ended_at=datetime.fromtimestamp(ended, timezone.utc).isoformat())
+    try:
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with open(root / 'sessions.jsonl', 'ab', opener=lambda p, f: os.open(p, f, 0o600)) as f:
+            f.write((json.dumps(record) + '\n').encode())
+    except OSError as error:
+        print(f'kettyl: could not log session: {error}', file=sys.stderr)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except KeyboardInterrupt:
+        print('\nCancelled.', file=sys.stderr)
+        sys.exit(130)
+    except (ValueError, OSError, configparser.Error, subprocess.CalledProcessError) as error:
+        sys.exit(f'kettyl: {error}')
