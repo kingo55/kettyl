@@ -34,6 +34,16 @@ Ctrl-C cancels a running timer. At zero, kettyl prints a completion message and 
 
 **Linux (best effort):** use the same commands in a terminal. There is no menu bar kettle. Desktop alerts need `notify-send` and a running desktop notification service.
 
+## Working with agents
+
+Ask an agent to pick one item from your task list and suggest a time limit. When you’re ready, the agent can run the ordinary `kettyl` command for you while you do the work. Start one session at a time; kettyl doesn’t read the list or queue the next timer.
+
+- **Sales follow-up:** `kettyl 5m "Email the prospect"` — spend five minutes writing to the buyer about an open opportunity. End the email with a concrete next step, such as proposing a call on Tuesday.
+- **Client project:** Later, run `kettyl 30m "Brief agents on client launch"` to write the goal, constraints, and deliverable for each agent. Share the brief in chat.
+- **Human review:** While other agents keep working, run `kettyl 5m "Check kettle in light and dark"` and inspect the menu bar yourself. Report which details are hard to see and in which mode.
+
+**Done** means the time is up, not that the task is complete. Put your findings or next step back in chat or on the task list before moving on.
+
 ## Settings and history
 
 Create `~/.config/kettyl/config.ini` to change the defaults (`$XDG_CONFIG_HOME/kettyl/config.ini` if set). All keys are optional:
