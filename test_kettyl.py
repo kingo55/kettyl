@@ -62,6 +62,55 @@ class NotificationFailureTests(unittest.TestCase):
                 self.assertEqual(log.call_args.args[3:], (0, 300, 'completed'))
 
 
+class PauseTests(unittest.TestCase):
+    def test_menu_pause_excludes_break_from_completed_and_cancelled_sessions(self):
+        for resume in (True, False):
+            with self.subTest(resume=resume), ExitStack() as stack:
+                root = stack.enter_context(TemporaryDirectory())
+                history = Path(root) / 'kettyl/sessions.jsonl'
+                stack.enter_context(patch.dict(kettyl.os.environ, XDG_STATE_HOME=root))
+                stack.enter_context(redirect_stdout(io.StringIO()))
+                stack.enter_context(patch.object(kettyl.sys, 'stdin', io.StringIO()))
+                clock = stack.enter_context(patch.object(kettyl.time, 'monotonic', return_value=0))
+                notify = stack.enter_context(patch.object(kettyl, 'desktop_notify'))
+                cue = stack.enter_context(patch.object(kettyl, 'play_countdown_cue'))
+                menu = Mock(active=True)
+                events = iter([(6.5, 'pause'), (100, 'resume'), (104, 'end')] if resume
+                              else [(6.5, 'pause'), (100, 'end')])
+                event = next(events)
+
+                def wait(readers, writers, errors, delay):
+                    nonlocal event
+                    wake = float('inf') if delay is None else clock.return_value + delay
+                    if event[0] <= wake:
+                        clock.return_value, action = event
+                        if event[0] == 100:
+                            notify.assert_not_called()
+                            self.assertEqual(cue.call_count, 2)
+                            self.assertFalse(history.exists())
+                        menu.actions.return_value = [{'action': action}]
+                        event = next(events, None)
+                        return [menu.process.stdout], [], []
+                    clock.return_value = wake
+                    return [], [], []
+
+                stack.enter_context(patch.object(kettyl.select, 'select', side_effect=wait))
+                kettyl.run_session('Tea', 0, 10, 'Tea', True, 1, 5, True, menu)
+
+                self.assertIsNone(event)
+                self.assertEqual(menu.publish.call_args_list[1].args[2:], ('Tea — Paused · 00:04 left', 10, 3.5))
+                if resume:
+                    self.assertEqual(menu.publish.call_args_list[2].args[1], 103.5)
+                    notify.assert_called_once_with('Tea complete.', True)
+                    self.assertEqual(cue.call_count, 5)
+                else:
+                    notify.assert_not_called()
+                record = json.loads(history.read_text())
+                self.assertEqual(record['status'], 'completed' if resume else 'cancelled')
+                self.assertEqual(record['planned_seconds'], 10)
+                self.assertEqual(record['elapsed_seconds'], 10 if resume else 6.5)
+
+
 class TerminalLabelTests(unittest.TestCase):
     def test_label_is_escaped_only_for_terminal_output(self):
         name = '茶 👩‍💻\n\r\t\x1b[2J\x07\x7f\x9b\u202e!'

@@ -175,9 +175,12 @@ function run(args) {
         if ($.getppid() !== parent) app.terminate(null)
         if (!state) return
         const done = state.deadline === null
-        const remaining = done ? 0 : Math.max(0, state.deadline - $.NSProcessInfo.processInfo.systemUptime)
+        const remaining = done ? 0 : state.pausedLeft === null
+            ? Math.max(0, state.deadline - $.NSProcessInfo.processInfo.systemUptime)
+            : state.pausedLeft
         const left = Math.min(state.total, Math.ceil(remaining))
-        const title = (done ? 'Done' : clock(left)) + (state.name ? ' •' : '')
+        const title = (done ? 'Done' : (state.pausedLeft === null ? '' : 'Paused ') + clock(left))
+            + (state.name ? ' •' : '')
         if (ObjC.unwrap(item.button.title) !== title) item.button.title = title
         const times = `${clock(state.total - left)} elapsed / ${clock(state.total)} total`
         if (ObjC.unwrap(timing.title) !== times) timing.title = times
@@ -199,9 +202,13 @@ function run(args) {
             const wasDone = state && state.deadline === null
             state = JSON.parse(lines[lines.length - 1])
             const done = state.deadline === null
+            const paused = state.pausedLeft !== null
             render()
             item.button.toolTip = state.preview
             info.title = state.preview
+            pause.title = paused ? 'Resume' : 'Pause'
+            pause.enabled = !done
+            extendFive.enabled = extendTen.enabled = restart.enabled = !paused
             end.title = done ? 'Dismiss' : 'End Timer'
             if (done !== wasDone) item.button.highlight(done)
         }
@@ -252,6 +259,8 @@ function run(args) {
                 readState()
                 render()
             }},
+            'pause:': {types: ['void', ['id']], implementation: () =>
+                send(state.pausedLeft === null ? 'pause' : 'resume')},
             'extendFive:': {types: ['void', ['id']], implementation: () => send('extend5')},
             'extendTen:': {types: ['void', ['id']], implementation: () => send('extend10')},
             'restart:': {types: ['void', ['id']], implementation: () => send('restart')},
@@ -273,9 +282,11 @@ function run(args) {
         entry.target = target
         return entry
     }
-    addItem('+5 min', 'extendFive:')
-    addItem('+10 min', 'extendTen:')
-    addItem('Start Over', 'restart:')
+    const pause = addItem('Pause', 'pause:')
+    pause.enabled = false
+    const extendFive = addItem('+5 min', 'extendFive:')
+    const extendTen = addItem('+10 min', 'extendTen:')
+    const restart = addItem('Start Over', 'restart:')
     addItem('Edit Label…', 'editAfterMenu:')
     menu.addItem($.NSMenuItem.separatorItem)
     const end = addItem('End Timer', 'end:')
@@ -293,9 +304,10 @@ class MenuStatus:
         self.active = True
         self.pending = b''
 
-    def publish(self, name, deadline, preview, total):
+    def publish(self, name, deadline, preview, total, paused_left):
         if self.active:
-            update = json.dumps(dict(name=name, deadline=deadline, preview=preview, total=total)).encode('ascii')
+            update = json.dumps(dict(name=name, deadline=deadline, preview=preview, total=total,
+                                     pausedLeft=paused_left)).encode('ascii')
             try:
                 self.process.stdin.write(update + b'\n')
             except BrokenPipeError:
@@ -337,6 +349,8 @@ def finish_preview(label, finish):
 def run_session(name, started, seconds, preview, sound, reminders, interval, logging, menu):
     segment_start = time.monotonic()
     deadline = segment_start + seconds
+    total = seconds
+    paused_left = None
     elapsed = 0.0
     completed = ended = None
     status = next_reminder = previous_left = None
@@ -363,13 +377,15 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
     def publish():
         if menu:
             menu.publish(name, None if completed is not None else deadline, preview,
-                         round(deadline - segment_start))
+                         total, paused_left)
 
     try:
         publish()
+        if interactive:
+            print('Type p and press Enter to pause or resume.', flush=True)
         while True:
             now = time.monotonic()
-            if completed is None and now >= deadline:
+            if completed is None and paused_left is None and now >= deadline:
                 elapsed += deadline - segment_start
                 completed, ended, status = now, time.time(), 'completed'
                 next_reminder = 1
@@ -387,32 +403,56 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
 
             for message in actions:
                 action = message['action']
+                if action == 'toggle':
+                    action = 'pause' if paused_left is None else 'resume'
                 if action == 'end':
                     if completed is None:
-                        elapsed += now - segment_start
+                        if paused_left is None:
+                            elapsed += now - segment_start
                         ended, status = time.time(), 'cancelled'
                         print(('\r\033[K' if terminal else '') + 'Timer ended.', flush=True)
                     return
                 if action == 'label':
                     name = message['name'].strip() or None
-                elif action in ('extend5', 'extend10', 'restart'):
+                elif action == 'pause' and completed is None and paused_left is None:
+                    elapsed += now - segment_start
+                    paused_left = deadline - now
+                elif action == 'resume' and paused_left is not None:
+                    segment_start = now
+                    deadline = now + paused_left
+                    paused_left = None
+                elif action in ('extend5', 'extend10', 'restart') and paused_left is None:
                     if completed is not None:
                         segment_start = deadline = now
                     elif action == 'restart':
                         elapsed += now - segment_start
                         segment_start = now
-                    deadline = (now + seconds if action == 'restart'
-                                else deadline + (300 if action == 'extend5' else 600))
+                    if action == 'restart':
+                        total = seconds
+                        deadline = now + total
+                    else:
+                        extension = 300 if action == 'extend5' else 600
+                        total = (0 if completed is not None else total) + extension
+                        deadline += extension
                     completed = ended = status = previous_left = None
+                else:
+                    continue
 
-                if completed is None:
+                if paused_left is not None:
+                    minutes, remainder = divmod(math.ceil(paused_left), 60)
+                    preview = f'{label()} — Paused · {minutes:02}:{remainder:02} left'
+                elif completed is None:
                     preview = finish_preview(label(), time.time() + deadline - now)
                 else:
                     preview = f'{label()} — complete'
+                if action in ('pause', 'resume'):
+                    print(('\r\033[K' if terminal else '') + terminal_text(preview), flush=True)
                 publish()
             actions = []
 
-            if completed is None:
+            if paused_left is not None:
+                wake_at = None
+            elif completed is None:
                 left = max(1, math.ceil(deadline - now))
                 if left != previous_left:
                     if sound and left <= 5:
@@ -433,22 +473,32 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
                     return
                 wake_at = min(close_at, reminder_at) if next_reminder <= reminders else close_at
 
-            sources = [sys.stdin] if completed is not None and interactive else []
+            sources = [sys.stdin] if interactive else []
             if menu and menu.active:
                 sources.append(menu.process.stdout)
-            delay = max(0, wake_at - time.monotonic())
+            delay = None if wake_at is None else max(0, wake_at - time.monotonic())
             if not sources:
+                if paused_left is not None:
+                    # No controller remains to resume a noninteractive timer.
+                    ended, status = time.time(), 'cancelled'
+                    return
                 time.sleep(delay)
                 continue
             ready, _, _ = select.select(sources, [], [], delay)
             if sys.stdin in ready:
-                sys.stdin.readline()
-                return
-            if ready:
-                actions = menu.actions()
+                command = os.read(sys.stdin.fileno(), 4096)
+                if completed is not None:
+                    return
+                if not command:
+                    interactive = False
+                elif b'p' in command.splitlines():
+                    actions.append({'action': 'toggle'})
+            if menu and menu.active and menu.process.stdout in ready:
+                actions.extend(menu.actions())
     except KeyboardInterrupt:
         if completed is None:
-            elapsed += min(time.monotonic(), deadline) - segment_start
+            if paused_left is None:
+                elapsed += min(time.monotonic(), deadline) - segment_start
             ended, status = time.time(), 'cancelled'
         raise
     finally:

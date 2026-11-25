@@ -25,12 +25,15 @@ Run `kettyl` without arguments for the default 25 minutes. Durations are whole n
 
 | Control | What it does |
 | --- | --- |
+| **Pause / Resume** | Freeze the countdown, then continue with the same time left. |
 | **+5 min / +10 min** | Extend the countdown, or resume from **Done** for that long. |
 | **Start Over** | Restart at the original duration without erasing work already logged in this session. |
 | **Edit Label…** | Rename the session; save an empty field to clear the label. |
-| **End Timer** / **Dismiss** | Cancel a running session, or close a completed one. |
+| **End Timer** / **Dismiss** | Cancel a running or paused session, or close a completed one. |
 
-Ctrl-C cancels a running timer. At zero, kettyl prints a completion message and requests a notification. By default it repeats the alert twice, 30 seconds apart. The menu stays at **Done** for 30 seconds or until the last reminder, whichever is later, unless you resume or dismiss it. Press Enter in Terminal to dismiss. Use `--no-menu` to skip the menu and its extra holding time, not the alerts.
+In an interactive terminal, type `p` and press Enter to pause or resume, including with `--no-menu`. While paused, the kettle and terminal show the time left instead of a finish estimate, and countdown sounds and alerts stop. Resume to get a new finish estimate or to use **+5 min**, **+10 min**, or **Start Over**. Keep kettyl running during the break; a paused session can’t be restored after quitting.
+
+Ctrl-C cancels a running or paused timer. At zero, kettyl prints a completion message and requests a notification. By default it repeats the alert twice, 30 seconds apart. The menu stays at **Done** for 30 seconds or until the last reminder, whichever is later, unless you extend, restart, or dismiss it. Press Enter in Terminal to dismiss. Use `--no-menu` to skip the menu and its extra holding time, not the alerts.
 
 **Linux (best effort):** use the same commands in a terminal. There is no menu bar kettle. Desktop alerts need `notify-send` and a running desktop notification service.
 
@@ -59,7 +62,7 @@ log_sessions = yes
 
 `interval` is seconds between reminders; `reminders = 0` keeps only the completion alert. With sound on, the final five seconds each get a Pop on macOS or an interactive terminal bell on Linux. `sound = no` mutes the countdown and requests silent notifications.
 
-History is local: `~/.local/state/kettyl/sessions.jsonl` (or `$XDG_STATE_HOME/kettyl/sessions.jsonl`). Each line records the final label, UTC start/end times, original planned seconds, accumulated active seconds and completed/cancelled status. Extensions and restarts share one entry; waiting at **Done** doesn’t count. Terminal output escapes control characters in labels without changing the saved label. Set `log_sessions = no` to stop writing new entries.
+History is local: `~/.local/state/kettyl/sessions.jsonl` (or `$XDG_STATE_HOME/kettyl/sessions.jsonl`). Each line records the final label, UTC start/end times, original planned seconds, accumulated active seconds and completed/cancelled status. Pauses don’t create separate entries or count as active time; neither does waiting at **Done**. Extensions and restarts share one entry, so active time can exceed planned time. End the current timer and start a new one when switching tasks so the time stays under the right label. Terminal output escapes control characters in labels without changing the saved label. Set `log_sessions = no` to stop writing new entries.
 
 ## Uninstall
 
