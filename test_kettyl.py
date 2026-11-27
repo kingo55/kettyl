@@ -15,6 +15,62 @@ kettyl = module_from_spec(spec_from_loader(loader.name, loader))
 loader.exec_module(kettyl)
 
 
+class LinuxNotificationTests(unittest.TestCase):
+    def test_foreground_notification_and_fallback(self):
+        name = '--help <b>Tea & coffee</b> "茶" 👩‍💻\nSecond line'
+        message = name + ' complete.'
+        body = '--help &lt;b&gt;Tea &amp; coffee&lt;/b&gt; "茶" 👩‍💻\nSecond line complete.'
+        for helper, sound in (('success', True), ('success', False),
+                              ('missing', False), ('failing', False)):
+            with self.subTest(helper=helper, sound=sound), ExitStack() as stack:
+                root = Path(stack.enter_context(TemporaryDirectory()))
+                capture = root / 'notifications'
+                if helper != 'missing':
+                    script = root / 'notify-send'
+                    script.write_text('#!/bin/sh\nprintf "%s\\000" "$@" >> "$CAPTURE"\n'
+                                      + ('echo "private helper error" >&2\nexit 1\n'
+                                         if helper == 'failing' else ''))
+                    script.chmod(0o700)
+                config = root / 'config.ini'
+                config.write_text(f'[timer]\nsound = {"yes" if sound else "no"}\n'
+                                  'reminders = 1\ninterval = 1\n')
+                stack.enter_context(patch.dict(kettyl.os.environ, PATH=str(root),
+                                               CAPTURE=str(capture), XDG_STATE_HOME=str(root)))
+                stack.enter_context(patch.object(kettyl, 'CONFIG', config))
+                stack.enter_context(patch.object(kettyl.sys, 'platform', 'linux'))
+                stack.enter_context(patch.object(kettyl.sys, 'argv', ['kettyl', '--', '0', name]))
+                stack.enter_context(patch.object(kettyl.sys, 'stdin', io.StringIO()))
+                clock = stack.enter_context(patch.object(kettyl.time, 'monotonic', return_value=0))
+                stack.enter_context(patch.object(kettyl.time, 'sleep',
+                                                side_effect=lambda delay: setattr(
+                                                    clock, 'return_value', clock.return_value + delay)))
+                stdout = stack.enter_context(redirect_stdout(io.StringIO()))
+                stderr = stack.enter_context(redirect_stderr(io.StringIO()))
+                kettyl.main()
+
+                complete = message.replace('\n', r'\n')
+                self.assertEqual(stdout.getvalue().splitlines()[1:],
+                                 [complete, 'Reminder 1/1: ' + complete])
+                if helper == 'missing':
+                    self.assertFalse(capture.exists())
+                else:
+                    hint = 'string:sound-name:bell' if sound else 'boolean:suppress-sound:true'
+                    prefix = ['-h', hint, '--', 'kettyl']
+                    expected = [*prefix, body]
+                    if helper == 'success':
+                        expected += [*prefix, 'Reminder 1/1: ' + body]
+                    self.assertEqual(capture.read_bytes().decode().split('\0'), [*expected, ''])
+                if helper == 'success':
+                    self.assertEqual(stderr.getvalue(), '')
+                else:
+                    self.assertEqual(stderr.getvalue().count('desktop notifications disabled'), 1)
+                    self.assertNotIn('private helper error', stderr.getvalue())
+                record, = (root / 'kettyl/sessions.jsonl').read_text().splitlines()
+                record = json.loads(record)
+                self.assertEqual((record['name'], record['status'], record['planned_seconds'],
+                                  record['elapsed_seconds']), (name, 'completed', 0, 0))
+
+
 class NotificationFailureTests(unittest.TestCase):
     def test_failure_keeps_terminal_reminder_and_menu_session(self):
         for fail_setup in (True, False):

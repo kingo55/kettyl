@@ -2,7 +2,7 @@
 
 ![kettyl — Start in Terminal. Keep time in the menu bar. Example: kettyl 15m "Review PR".](assets/kettyl-hero.svg)
 
-kettyl is a focus timer for the macOS menu bar. Start a session in Terminal, glance at the kettle’s ring to see how far along you are, and add five more minutes if you need them.
+kettyl is a foreground focus timer for macOS and Linux. Start a session in a terminal and get notified when time is up. On macOS, the menu bar kettle also shows progress and lets you control the session.
 
 ## Install and start
 
@@ -15,13 +15,21 @@ kettyl 15m "Review PR"
 
 The installer creates `~/.local/bin` if needed and copies `kettyl` there. No `sudo` is needed, and it doesn’t change your shell settings. If it prints a `PATH` hint, run the suggested `export` before starting the timer. Prefer not to install? Run `./kettyl 15m "Review PR"` directly from the checkout.
 
-Terminal prints the estimated finish time and counts down. Leave it running. The menu bar shows the time remaining and a color dot. Each new timer starts with a random swatch; colors can repeat. Hover for the session name and finish time, or click for time left and time elapsed in the current countdown.
+The terminal prints the estimated finish time and counts down. Leave it running. On macOS, the menu bar shows the time remaining and a color dot. Each new timer starts with a random swatch; colors can repeat. Hover for the session name and finish time, or click for time left and time elapsed in the current countdown.
 
 Run `kettyl` without arguments for the default 25 minutes. Durations are whole numbers: `90` or `90s` for seconds, `5m` for minutes, `1h` for an hour.
 
 **Try notifications without waiting:** run `kettyl 0`. On macOS, kettyl creates a local `kettyl.app` notification helper. Allow notifications for **kettyl** when prompted, not Script Editor. If no banner appears, check **System Settings → Notifications → kettyl** and your Focus settings. A failed helper or delivery command produces one warning per session; terminal reminders, menu controls and logging still work.
 
+### KDE Plasma and GNOME
+
+Use the same install and timer commands. The countdown, `p` + Enter to pause/resume, reminders, and session history work without a panel icon or shell extension. There is no Linux tray menu.
+
+For banners, run kettyl in your logged-in graphical session and install `notify-send` if it’s missing (`libnotify-bin` on Debian/Ubuntu, `libnotify` on Fedora/Arch). Try `notify-send kettyl "Test notification"` first, then `kettyl 0 "Linux smoke test"`. Both should request a banner; Do Not Disturb or desktop preferences can hide it. If the command is unavailable or fails, kettyl warns once and continues in the terminal. Press Enter after completion to dismiss pending reminders.
+
 ## Running and finishing
+
+macOS menu controls:
 
 | Control | What it does |
 | --- | --- |
@@ -34,8 +42,6 @@ Run `kettyl` without arguments for the default 25 minutes. Durations are whole n
 In an interactive terminal, type `p` and press Enter to pause or resume, including with `--no-menu`. While paused, elapsed time stops accumulating, and countdown sounds and alerts stop. Resume to get a new finish estimate or to use **Restart Timer…**. Keep kettyl running during the break; a paused session can’t be restored after quitting.
 
 Ctrl-C cancels a running or paused timer. At zero, kettyl prints a completion message and requests a notification. By default it repeats the alert twice, 30 seconds apart. The menu stays at **Done** for 30 seconds or until the last reminder, whichever is later, unless you extend, restart, or dismiss it. Press Enter in Terminal to dismiss. Use `--no-menu` to skip the menu and its extra holding time, not the alerts.
-
-**Linux (best effort):** use the same commands in a terminal. There is no menu bar kettle. Desktop alerts need `notify-send` and a running desktop notification service.
 
 ## Working with agents
 

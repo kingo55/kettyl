@@ -5,6 +5,7 @@ import configparser
 import json
 import math
 from datetime import datetime, timezone
+from html import escape
 import plistlib
 import os
 from pathlib import Path
@@ -101,7 +102,9 @@ def desktop_notify(message, sound):
         command = ['open', '-n', '-W', '-a', notification_app(), '--args',
                    'sound' if sound else 'silent', message]
     elif sys.platform.startswith('linux'):
-        command = ['notify-send', '-h', 'string:sound-name:bell' if sound else 'boolean:suppress-sound:true', 'kettyl', message]
+        hint = 'string:sound-name:bell' if sound else 'boolean:suppress-sound:true'
+        # Notification bodies support markup; labels should always be literal.
+        command = ['notify-send', '-h', hint, '--', 'kettyl', escape(message, quote=False)]
     else:
         raise ValueError('desktop notifications require macOS or Linux')
     # The helper may echo its arguments on error; report failures ourselves.
