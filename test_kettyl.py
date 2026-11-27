@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import subprocess
 import unittest
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
@@ -36,6 +37,7 @@ class LinuxNotificationTests(unittest.TestCase):
                                   'reminders = 1\ninterval = 1\n')
                 stack.enter_context(patch.dict(kettyl.os.environ, PATH=str(root),
                                                CAPTURE=str(capture), XDG_STATE_HOME=str(root)))
+                os.environ.pop('DBUS_SESSION_BUS_ADDRESS', None)
                 stack.enter_context(patch.object(kettyl, 'CONFIG', config))
                 stack.enter_context(patch.object(kettyl.sys, 'platform', 'linux'))
                 stack.enter_context(patch.object(kettyl.sys, 'argv', ['kettyl', '--', '0', name]))
@@ -69,6 +71,84 @@ class LinuxNotificationTests(unittest.TestCase):
                 record = json.loads(record)
                 self.assertEqual((record['name'], record['status'], record['planned_seconds'],
                                   record['elapsed_seconds']), (name, 'completed', 0, 0))
+
+
+class LinuxMenuTests(unittest.TestCase):
+    def test_optional_helper_launch(self):
+        with patch.object(kettyl.sys, 'platform', 'linux'), \
+                patch.dict(os.environ, DBUS_SESSION_BUS_ADDRESS='unix:path=/example'), \
+                patch.object(kettyl.subprocess, 'Popen') as start:
+            with kettyl.menu_status(False) as menu:
+                self.assertIsNone(menu)
+            start.assert_not_called()
+            with kettyl.menu_status(True) as menu:
+                self.assertFalse(menu.visible)
+            self.assertEqual(start.call_args.args[0][1:],
+                             [str(Path(kettyl.__file__).resolve()), '--linux-menu-helper'])
+            start.return_value.terminate.assert_called_once_with()
+            start.side_effect = FileNotFoundError
+            with kettyl.menu_status(True) as menu:
+                self.assertIsNone(menu)
+
+    def exercise_session(self, events):
+        with ExitStack() as stack:
+            read_fd, write_fd = os.pipe()
+            reader = stack.enter_context(os.fdopen(read_fd, 'rb', buffering=0))
+            writer = stack.enter_context(os.fdopen(write_fd, 'wb', buffering=0))
+            snapshots = io.BytesIO()
+            menu = kettyl.MenuStatus(Mock(stdin=snapshots, stdout=reader), awaiting_ready=True)
+            clock = stack.enter_context(patch.object(kettyl.time, 'monotonic', return_value=0))
+            stack.enter_context(patch.object(kettyl.time, 'sleep',
+                                            side_effect=lambda delay: setattr(
+                                                clock, 'return_value', clock.return_value + delay)))
+            stack.enter_context(patch.object(kettyl.sys, 'stdin', io.StringIO()))
+            stdout = stack.enter_context(redirect_stdout(io.StringIO()))
+            notify = stack.enter_context(patch.object(kettyl, 'desktop_notify'))
+            log = stack.enter_context(patch.object(kettyl, 'log_session'))
+            events = iter(events)
+            event = next(events, None)
+
+            def wait(readers, _writers, _errors, delay):
+                nonlocal event
+                wake = float('inf') if delay is None else clock.return_value + delay
+                if event and event[0] <= wake:
+                    clock.return_value, action = event
+                    if action == 'ready':
+                        self.assertEqual(snapshots.getvalue(), b'')
+                    if action is None:
+                        writer.close()  # missing dependency, no host or a disappearing host
+                    else:
+                        writer.write(json.dumps({'action': action}).encode() + b'\n')
+                    event = next(events, None)
+                    self.assertIn(reader, readers)
+                    return [reader], [], []
+                self.assertIsNotNone(delay, 'paused session has no further actions')
+                clock.return_value = wake
+                return [], [], []
+
+            stack.enter_context(patch.object(kettyl.select, 'select', side_effect=wait))
+            kettyl.run_session('Tea', 0, 3, 'Tea', False, 0, 1, True, menu)
+            self.assertIsNone(event)
+            notify.assert_called_once_with('Tea complete.', False)
+            self.assertEqual(stdout.getvalue().splitlines()[-1], 'Tea complete.')
+            log.assert_called_once()
+            return clock.return_value, [json.loads(line) for line in snapshots.getvalue().splitlines()]
+
+    def test_ready_helper_can_pause_resume_extend_and_dismiss(self):
+        elapsed, states = self.exercise_session(
+            [(0.5, 'ready'), (1, 'toggle'), (2, 'toggle'), (3, 'extend5'), (305, 'end')])
+        self.assertEqual(elapsed, 305)
+        self.assertEqual([(s['name'], s['deadline'], s['pausedLeft']) for s in states],
+                         [('Tea', 3, None), ('Tea', 3, 2), ('Tea', 4, None),
+                          ('Tea', 304, None), ('Tea', None, None)])
+
+    def test_only_visible_menu_holds_completion_and_host_loss_ends_hold(self):
+        for events, elapsed, published in (([], 3, 0), ([(1, None)], 3, 0),
+                                          ([(0.5, 'ready'), (4, None)], 4, 2)):
+            with self.subTest(events=events):
+                end, states = self.exercise_session(events)
+                self.assertEqual(end, elapsed)
+                self.assertEqual(len(states), published)
 
 
 class NotificationFailureTests(unittest.TestCase):

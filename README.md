@@ -23,9 +23,11 @@ Run `kettyl` without arguments for the default 25 minutes. Durations are whole n
 
 ### KDE Plasma and GNOME
 
-Use the same install and timer commands. The countdown, `p` + Enter to pause/resume, reminders, and session history work without a panel icon or shell extension. There is no Linux tray menu.
+Use the same install and timer commands. The countdown, `p` + Enter to pause/resume, reminders, and session history work without a panel icon or shell extension.
 
 For banners, run kettyl in your logged-in graphical session and install `notify-send` if it’s missing (`libnotify-bin` on Debian/Ubuntu, `libnotify` on Fedora/Arch). Try `notify-send kettyl "Test notification"` first, then `kettyl 0 "Linux smoke test"`. Both should request a banner; Do Not Disturb or desktop preferences can hide it. If the command is unavailable or fails, kettyl warns once and continues in the terminal. Press Enter after completion to dismiss pending reminders.
+
+**Optional panel kettle:** install GTK 3, PyGObject for the system Python, and the `AyatanaAppIndicator3` typelib. Use Plasma’s System Tray or enable an AppIndicator-compatible GNOME Shell extension. Start `kettyl 5m "Panel test"` and open the kettle menu for the session name, remaining time, Pause/Resume, Add 5 Minutes, and End Session. Without a compatible host or the optional libraries, kettyl stays terminal-only. Use `--no-menu` to skip the indicator explicitly.
 
 ## Running and finishing
 

@@ -395,39 +395,202 @@ function run(args) {
 '''
 
 
+def linux_menu_helper():
+    import gi
+    gi.require_version('Gtk', '3.0')
+    gi.require_version('AyatanaAppIndicator3', '0.1')
+    from gi.repository import AyatanaAppIndicator3 as Indicator, Gio, GLib, Gtk
+    import signal
+
+    if not Gtk.init_check()[0]:
+        return
+    watcher_name = 'org.kde.StatusNotifierWatcher'
+    watcher = Gio.DBusProxy.new_for_bus_sync(
+        Gio.BusType.SESSION, Gio.DBusProxyFlags.DO_NOT_AUTO_START, None,
+        watcher_name, '/StatusNotifierWatcher', watcher_name, None)
+
+    def has_host():
+        if not watcher.get_name_owner():
+            return False
+        try:
+            reply = watcher.call_sync('org.freedesktop.DBus.Properties.Get',
+                                      GLib.Variant('(ss)', (watcher_name, 'IsStatusNotifierHostRegistered')),
+                                      Gio.DBusCallFlags.NO_AUTO_START, 500, None)
+        except GLib.Error:
+            return False
+        return reply.unpack()[0]
+
+    if not has_host():
+        return
+
+    def send(action):
+        print(json.dumps({'action': action}), flush=True)
+
+    def quit_menu(*_):
+        Gtk.main_quit()
+        return False
+
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, quit_menu)
+    with tempfile.TemporaryDirectory(prefix='kettyl-indicator-') as tmp:
+        icon = Path(tmp) / 'kettyl.svg'
+        icon.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">'
+                        + KETTLE_ART.replace('currentColor', '#ed8b26') + '</svg>')
+        indicator = Indicator.Indicator.new(f'kettyl-{os.getpid()}', str(icon),
+                                            Indicator.IndicatorCategory.APPLICATION_STATUS)
+        indicator.set_title('kettyl')
+        menu = Gtk.Menu()
+
+        def item(label, action=None):
+            entry = Gtk.MenuItem(label=label)
+            if action:
+                entry.connect('activate', lambda _: send(action))
+            entry.set_sensitive(False)
+            menu.append(entry)
+            return entry
+
+        name = item('Focus session')
+        timing = item('Starting…')
+        pause = item('Pause Timer', 'toggle')
+        extend = item('Add 5 Minutes', 'extend5')
+        end = item('End Session', 'end')
+        menu.show_all()
+        indicator.set_menu(menu)
+
+        state = None
+        pending = b''
+
+        def render():
+            if state is not None:
+                paused = state['pausedLeft']
+                deadline = state['deadline']
+                if deadline is None:
+                    text = 'Done'
+                else:
+                    left = paused if paused is not None else deadline - time.monotonic()
+                    minutes, seconds = divmod(max(0, math.ceil(left)), 60)
+                    text = f'{minutes}:{seconds:02}' + (' paused' if paused is not None else ' left')
+                if timing.get_label() != text:
+                    timing.set_label(text)
+            return True
+
+        def read_state(fd, _condition):
+            nonlocal pending, state
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                return quit_menu()
+            *lines, pending = (pending + chunk).split(b'\n')
+            if lines:
+                state = json.loads(lines[-1])
+                name.set_label(terminal_text(state['name'] or 'Focus session'))
+                done = state['deadline'] is None
+                pause.set_label('Resume Timer' if state['pausedLeft'] is not None else 'Pause Timer')
+                pause.set_sensitive(not done)
+                extend.set_sensitive(True)
+                end.set_label('Dismiss' if done else 'End Session')
+                end.set_sensitive(True)
+                render()
+            return True
+
+        def host_changed(*_):
+            if not has_host():
+                quit_menu()
+
+        def connection_changed(_indicator, connected):
+            if connected:
+                if has_host():
+                    send('ready')
+                else:
+                    quit_menu()
+            else:
+                quit_menu()
+
+        watcher.connect('notify::g-name-owner', host_changed)
+        watcher.connect('g-properties-changed', host_changed)
+        watcher.connect('g-signal', lambda _proxy, _sender, event, _args:
+                        host_changed() if event == 'StatusNotifierHostUnregistered' else None)
+        indicator.connect('connection-changed', connection_changed)
+        GLib.io_add_watch(sys.stdin.fileno(), GLib.PRIORITY_DEFAULT,
+                          GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, read_state)
+        GLib.timeout_add(250, render)
+        indicator.set_status(Indicator.IndicatorStatus.ACTIVE)
+        Gtk.main()
+
+
 class MenuStatus:
-    def __init__(self, process):
+    def __init__(self, process, *, awaiting_ready=False):
         self.process = process
         self.active = True
+        self.ready = not awaiting_ready
+        self.latest = None
         self.pending = b''
+
+    @property
+    def visible(self):
+        return self.active and self.ready
+
+    def send(self, update):
+        try:
+            self.process.stdin.write(update)
+        except BrokenPipeError:
+            self.active = False
 
     def publish(self, name, deadline, preview, total, paused_left, *, original):
         if self.active:
             update = json.dumps(dict(name=name, deadline=deadline, preview=preview, total=total,
-                                     pausedLeft=paused_left, original=original)).encode('ascii')
-            try:
-                self.process.stdin.write(update + b'\n')
-            except BrokenPipeError:
-                self.active = False
+                                     pausedLeft=paused_left, original=original)).encode('ascii') + b'\n'
+            if self.ready:
+                self.send(update)
+            else:
+                self.latest = update
 
     def actions(self):
         chunk = os.read(self.process.stdout.fileno(), 4096)
         if not chunk:
             self.active = False
+            self.latest = None
             return []
         *lines, self.pending = (self.pending + chunk).split(b'\n')
-        return [json.loads(line) for line in lines]
+        actions = []
+        for line in lines:
+            message = json.loads(line)
+            if message['action'] == 'ready':
+                self.ready = True
+                if self.latest is not None:
+                    self.send(self.latest)
+                    self.latest = None
+            elif self.ready:
+                actions.append(message)
+        return actions
 
 
 @contextmanager
 def menu_status(enabled):
-    if not enabled or sys.platform != 'darwin':
+    linux = sys.platform.startswith('linux')
+    if not enabled or (linux and not os.environ.get('DBUS_SESSION_BUS_ADDRESS')):
         yield None
         return
-    with subprocess.Popen(['osascript', '-l', 'JavaScript', '-e', MENU_SCRIPT, str(os.getpid())],
-                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as process:
+    if sys.platform == 'darwin':
+        command = ['osascript', '-l', 'JavaScript', '-e', MENU_SCRIPT, str(os.getpid())]
+        stderr = None
+    elif linux:
+        # Distro PyGObject is typically installed for the system Python, not a venv.
+        python = '/usr/bin/python3' if Path('/usr/bin/python3').is_file() else sys.executable
+        command = [python, str(Path(__file__).resolve()), '--linux-menu-helper']
+        stderr = subprocess.DEVNULL
+    else:
+        yield None
+        return
+    try:
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=stderr, bufsize=0)
+    except OSError:
+        if not linux:
+            raise
+        yield None
+        return
+    with process:
         try:
-            yield MenuStatus(process)
+            yield MenuStatus(process, awaiting_ready=linux)
         finally:
             process.terminate()
 
@@ -491,11 +654,11 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
                     print('\r\033[K', end='')
                 previous_left = None
                 publish()
-                if logging and not (menu and menu.active):
+                if logging and not (menu and menu.visible):
                     log_session(name, started, ended, seconds, elapsed, status)
                     logging = False
                 notify(f'{label()} complete.')
-                if interactive and (reminders or (menu and menu.active)):
+                if interactive and (reminders or (menu and menu.visible)):
                     print('Press Enter to dismiss reminders.', flush=True)
 
             for message in actions:
@@ -567,7 +730,7 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
                     notify(f'Reminder {next_reminder}/{reminders}: {label()} complete.')
                     next_reminder += 1
                     continue
-                hold = 30 if menu and menu.active else 0
+                hold = 30 if menu and menu.visible else 0
                 close_at = completed + max(hold, reminders * interval)
                 if now >= close_at:
                     return
@@ -623,7 +786,7 @@ def main():
     cli.add_argument('seconds', metavar='duration', type=duration, nargs='?',
                      help='override configured duration, e.g. 90, 30s, 5m, or 1h')
     cli.add_argument('name', nargs='?', help='session label, e.g. "Review PR"')
-    cli.add_argument('--no-menu', action='store_true', help='hide the macOS menu bar countdown')
+    cli.add_argument('--no-menu', action='store_true', help='disable the menu bar or panel timer')
     args = cli.parse_args()
     default, sound, reminders, interval, logging = settings()
     seconds = default if args.seconds is None else args.seconds
@@ -652,6 +815,9 @@ def log_session(name, started, ended, seconds, elapsed, status):
 
 
 if __name__ == '__main__':
+    if sys.platform.startswith('linux') and sys.argv[1:] == ['--linux-menu-helper']:
+        linux_menu_helper()
+        sys.exit()
     try:
         main()
     except KeyboardInterrupt:
