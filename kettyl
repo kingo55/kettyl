@@ -375,7 +375,7 @@ function run(args) {
         entry.target = target
         return entry
     }
-    const edit = addItem('Edit Session…', 'editAfterMenu:')
+    const edit = addItem('Edit Session…', 'editAfterMenu:', 'pencil')
     menu.addItem($.NSMenuItem.separatorItem)
     const pause = addItem('Pause Timer', 'pause:', 'pause.fill')
     const extendFive = addItem('Add 5 Minutes', 'extendFive:', 'plus')
