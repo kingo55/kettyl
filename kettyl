@@ -381,7 +381,7 @@ function run(args) {
     const extendFive = addItem('Add 5 Minutes', 'extendFive:', 'plus')
     const extendTen = addItem('Add 10 Minutes', 'extendTen:', 'plus')
     menu.addItem($.NSMenuItem.separatorItem)
-    const restart = addItem('Restart Timer…', 'restartAfterMenu:')
+    const restart = addItem('Restart Timer…', 'restartAfterMenu:', 'arrow.counterclockwise')
     const end = addItem('End Session', 'end:', 'stop.fill')
     item.menu = menu
     const timer = $.NSTimer.timerWithTimeIntervalTargetSelectorUserInfoRepeats(0.25, target, 'tick:', null, true)
