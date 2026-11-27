@@ -15,7 +15,7 @@ kettyl 15m "Review PR"
 
 The installer creates `~/.local/bin` if needed and copies `kettyl` there. No `sudo` is needed, and it doesn’t change your shell settings. If it prints a `PATH` hint, run the suggested `export` before starting the timer. Prefer not to install? Run `./kettyl 15m "Review PR"` directly from the checkout.
 
-Terminal prints the estimated finish time and counts down. Leave it running. The menu bar shows the time remaining and a dot for a named session; hover for the label and finish time, or click for elapsed and total time.
+Terminal prints the estimated finish time and counts down. Leave it running. The menu bar shows the time remaining and a color dot. Each new timer starts with a random swatch; colors can repeat. Hover for the session name and finish time, or click for time left and time elapsed in the current countdown.
 
 Run `kettyl` without arguments for the default 25 minutes. Durations are whole numbers: `90` or `90s` for seconds, `5m` for minutes, `1h` for an hour.
 
@@ -25,13 +25,13 @@ Run `kettyl` without arguments for the default 25 minutes. Durations are whole n
 
 | Control | What it does |
 | --- | --- |
-| **Pause / Resume** | Freeze the countdown, then continue with the same time left. |
-| **+5 min / +10 min** | Extend the countdown, or resume from **Done** for that long. |
-| **Start Over** | Restart at the original duration without erasing work already logged in this session. |
-| **Edit Label…** | Rename the session; save an empty field to clear the label. |
-| **End Timer** / **Dismiss** | Cancel a running or paused session, or close a completed one. |
+| **Pause Timer / Resume Timer** | Freeze the countdown, then continue with the same time left. |
+| **Add 5 Minutes / Add 10 Minutes** | Add time without resetting elapsed time or unpausing. From **Done**, start a countdown for that long. |
+| **Restart Timer…** | Confirm a restart at the original duration. The elapsed display resets, but previously spent active time stays in history. |
+| **Edit Session…** | Change the name and choose a color swatch in one dialog without interrupting the timer. Save an empty name to clear it. The color dot appears next to the menu bar kettle and the session name, and applies only to this timer. |
+| **End Session / Dismiss** | Record a running or paused session as cancelled, or close a completed one. |
 
-In an interactive terminal, type `p` and press Enter to pause or resume, including with `--no-menu`. While paused, the kettle and terminal show the time left instead of a finish estimate, and countdown sounds and alerts stop. Resume to get a new finish estimate or to use **+5 min**, **+10 min**, or **Start Over**. Keep kettyl running during the break; a paused session can’t be restored after quitting.
+In an interactive terminal, type `p` and press Enter to pause or resume, including with `--no-menu`. While paused, elapsed time stops accumulating, and countdown sounds and alerts stop. Resume to get a new finish estimate or to use **Restart Timer…**. Keep kettyl running during the break; a paused session can’t be restored after quitting.
 
 Ctrl-C cancels a running or paused timer. At zero, kettyl prints a completion message and requests a notification. By default it repeats the alert twice, 30 seconds apart. The menu stays at **Done** for 30 seconds or until the last reminder, whichever is later, unless you extend, restart, or dismiss it. Press Enter in Terminal to dismiss. Use `--no-menu` to skip the menu and its extra holding time, not the alerts.
 

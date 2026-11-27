@@ -158,10 +158,29 @@ function run(args) {
     info.enabled = false
     const timing = menu.addItemWithTitleActionKeyEquivalent('', null, '')
     timing.enabled = false
-    menu.addItem($.NSMenuItem.separatorItem)
     let state
     let editor, field
+    const swatches = []
+    let draftColor = 0
     let pending = ''
+    const colors = [
+        ['Blue', $.NSColor.systemBlueColor], ['Green', $.NSColor.systemGreenColor],
+        ['Orange', $.NSColor.systemOrangeColor], ['Purple', $.NSColor.systemPurpleColor],
+        ['Pink', $.NSColor.systemPinkColor], ['Teal', $.NSColor.systemTealColor]
+    ]
+    let colorIndex = Math.floor(Math.random() * colors.length)
+    let lastTitle
+
+    function coloredTitle(text) {
+        const title = $.NSMutableAttributedString.alloc.init
+        title.mutableString.setString('●  ' + text)
+        title.addAttributeValueRange($.NSForegroundColorAttributeName, colors[colorIndex][1], $.NSMakeRange(0, 1))
+        return title
+    }
+
+    function updateSessionTitle() {
+        info.attributedTitle = coloredTitle(state.name || 'Focus session')
+    }
 
     function send(action, name) {
         output.writeData($(JSON.stringify({action, name}) + '\n').dataUsingEncoding($.NSUTF8StringEncoding))
@@ -179,10 +198,13 @@ function run(args) {
             ? Math.max(0, state.deadline - $.NSProcessInfo.processInfo.systemUptime)
             : state.pausedLeft
         const left = Math.min(state.total, Math.ceil(remaining))
-        const title = (done ? 'Done' : (state.pausedLeft === null ? '' : 'Paused ') + clock(left))
-            + (state.name ? ' •' : '')
-        if (ObjC.unwrap(item.button.title) !== title) item.button.title = title
-        const times = `${clock(state.total - left)} elapsed / ${clock(state.total)} total`
+        const paused = state.pausedLeft !== null
+        const title = done ? 'Done' : (paused ? 'Paused ' : '') + clock(left)
+        if (lastTitle !== title) {
+            item.button.attributedTitle = coloredTitle(title)
+            lastTitle = title
+        }
+        const times = `${done ? 'Done' : paused ? 'Paused' : 'Running'} · ${clock(left)} left / ${clock(state.total - left)} elapsed`
         if (ObjC.unwrap(timing.title) !== times) timing.title = times
         drawIcon(state.total ? Math.floor(steps * (1 - Math.min(1, remaining / state.total))) : steps)
     }
@@ -205,41 +227,88 @@ function run(args) {
             const paused = state.pausedLeft !== null
             render()
             item.button.toolTip = state.preview
-            info.title = state.preview
-            pause.title = paused ? 'Resume' : 'Pause'
+            updateSessionTitle()
+            edit.enabled = true
+            pause.title = paused ? 'Resume Timer' : 'Pause Timer'
+            pause.image = symbol(paused ? 'play.fill' : 'pause.fill')
             pause.enabled = !done
-            extendFive.enabled = extendTen.enabled = restart.enabled = !paused
-            end.title = done ? 'Dismiss' : 'End Timer'
+            extendFive.enabled = extendTen.enabled = end.enabled = true
+            restart.enabled = !paused
+            end.title = done ? 'Dismiss' : 'End Session'
             if (done !== wasDone) item.button.highlight(done)
         }
     }
 
-    function editLabel() {
+    function swatchImage(color, selected) {
+        const image = $.NSImage.alloc.initWithSize($.NSMakeSize(30, 30))
+        image.lockFocus
+        if (selected) {
+            const ring = $.NSBezierPath.bezierPathWithOvalInRect($.NSMakeRect(2, 2, 26, 26))
+            ring.lineWidth = 2
+            $.NSColor.labelColor.setStroke
+            ring.stroke
+        }
+        color.setFill
+        $.NSBezierPath.bezierPathWithOvalInRect($.NSMakeRect(6, 6, 18, 18)).fill
+        image.unlockFocus
+        return image
+    }
+
+    function selectSwatch(index) {
+        draftColor = index
+        swatches.forEach((button, i) => {
+            button.state = i === index ? $.NSControlStateValueOn : $.NSControlStateValueOff
+        })
+    }
+
+    function editSession() {
         if (!state) return
         if (!editor) {
             editor = $.NSPanel.alloc.initWithContentRectStyleMaskBackingDefer(
-                $.NSMakeRect(0, 0, 340, 92), $.NSWindowStyleMaskTitled | $.NSWindowStyleMaskClosable,
+                $.NSMakeRect(0, 0, 340, 166), $.NSWindowStyleMaskTitled | $.NSWindowStyleMaskClosable,
                 $.NSBackingStoreBuffered, false)
-            editor.title = 'Edit session label'
+            editor.title = 'Edit Session'
             editor.releasedWhenClosed = false
-            field = $.NSTextField.alloc.initWithFrame($.NSMakeRect(16, 52, 308, 24))
-            field.placeholderString = 'Optional session label'
+            function label(text, y) {
+                const view = $.NSTextField.labelWithString(text)
+                view.frame = $.NSMakeRect(16, y, 312, 18)
+                editor.contentView.addSubview(view)
+            }
+            label('Session name', 132)
+            field = $.NSTextField.alloc.initWithFrame($.NSMakeRect(16, 105, 308, 24))
+            field.placeholderString = 'Focus session'
+            field.setAccessibilityLabel('Session name')
             field.target = target
-            field.action = 'saveLabel:'
+            field.action = 'saveEdit:'
             editor.contentView.addSubview(field)
             editor.initialFirstResponder = field
+            label('Timer color', 75)
+            colors.forEach(([name, color], index) => {
+                const button = $.NSButton.buttonWithImageTargetAction(swatchImage(color, false), target, 'selectColor:')
+                button.setButtonType($.NSButtonTypeToggle)
+                button.alternateImage = swatchImage(color, true)
+                button.frame = $.NSMakeRect(16 + 36 * index, 42, 30, 30)
+                button.bordered = false
+                button.imageScaling = $.NSImageScaleNone
+                button.tag = index
+                button.toolTip = name
+                button.setAccessibilityLabel(name + ' timer color')
+                swatches.push(button)
+                editor.contentView.addSubview(button)
+            })
             const cancel = $.NSButton.buttonWithTitleTargetAction('Cancel', target, 'cancelEdit:')
-            cancel.frame = $.NSMakeRect(164, 12, 80, 32)
+            cancel.frame = $.NSMakeRect(164, 8, 80, 32)
             cancel.keyEquivalent = '\u001b'
             editor.contentView.addSubview(cancel)
-            const save = $.NSButton.buttonWithTitleTargetAction('Save', target, 'saveLabel:')
-            save.frame = $.NSMakeRect(244, 12, 80, 32)
+            const save = $.NSButton.buttonWithTitleTargetAction('Save', target, 'saveEdit:')
+            save.frame = $.NSMakeRect(244, 8, 80, 32)
             editor.defaultButtonCell = save.cell
             editor.contentView.addSubview(save)
         }
         const reopening = !editor.isVisible
         if (reopening) {
             field.stringValue = state.name || ''
+            selectSwatch(colorIndex)
             editor.center
         }
         app.activateIgnoringOtherApps(true)
@@ -250,6 +319,20 @@ function run(args) {
     function closeEditor() {
         editor.makeFirstResponder(editor)
         editor.orderOut(null)
+    }
+
+    function confirmRestart() {
+        const alert = $.NSAlert.alloc.init
+        alert.messageText = 'Restart Timer?'
+        alert.informativeText = `The countdown will restart at ${clock(state.original)}. Active time already spent stays in your session history.`
+        alert.addButtonWithTitle('Cancel')
+        alert.addButtonWithTitle('Restart Timer')
+        app.activateIgnoringOtherApps(true)
+        if (Number(alert.runModal) === Number($.NSAlertSecondButtonReturn)) send('restart')
+    }
+
+    function symbol(name) {
+        return $.NSImage.imageWithSystemSymbolNameAccessibilityDescription(name, '')
     }
 
     ObjC.registerSubclass({
@@ -263,13 +346,21 @@ function run(args) {
                 send(state.pausedLeft === null ? 'pause' : 'resume')},
             'extendFive:': {types: ['void', ['id']], implementation: () => send('extend5')},
             'extendTen:': {types: ['void', ['id']], implementation: () => send('extend10')},
-            'restart:': {types: ['void', ['id']], implementation: () => send('restart')},
+            'confirmRestart:': {types: ['void', ['id']], implementation: confirmRestart},
             'end:': {types: ['void', ['id']], implementation: () => send('end')},
-            'edit:': {types: ['void', ['id']], implementation: editLabel},
+            'edit:': {types: ['void', ['id']], implementation: editSession},
+            'selectColor:': {types: ['void', ['id']], implementation: sender => selectSwatch(Number(sender.tag))},
             'cancelEdit:': {types: ['void', ['id']], implementation: closeEditor},
-            'saveLabel:': {types: ['void', ['id']], implementation: () => {
+            'saveEdit:': {types: ['void', ['id']], implementation: () => {
                 closeEditor()
+                colorIndex = draftColor
+                lastTitle = null
+                updateSessionTitle()
+                render()
                 send('label', ObjC.unwrap(field.stringValue))
+            }},
+            'restartAfterMenu:': {types: ['void', ['id']], implementation: () => {
+                target.performSelectorWithObjectAfterDelay('confirmRestart:', null, 0)
             }},
             'editAfterMenu:': {types: ['void', ['id']], implementation: () => {
                 target.performSelectorWithObjectAfterDelay('edit:', null, 0)
@@ -277,22 +368,25 @@ function run(args) {
         }
     })
     const target = $.KettylMenu.alloc.init
-    function addItem(title, action) {
+    function addItem(title, action, icon) {
         const entry = menu.addItemWithTitleActionKeyEquivalent(title, action, '')
+        entry.enabled = false
+        if (icon) entry.image = symbol(icon)
         entry.target = target
         return entry
     }
-    const pause = addItem('Pause', 'pause:')
-    pause.enabled = false
-    const extendFive = addItem('+5 min', 'extendFive:')
-    const extendTen = addItem('+10 min', 'extendTen:')
-    const restart = addItem('Start Over', 'restart:')
-    addItem('Edit Label…', 'editAfterMenu:')
+    const edit = addItem('Edit Session…', 'editAfterMenu:')
     menu.addItem($.NSMenuItem.separatorItem)
-    const end = addItem('End Timer', 'end:')
+    const pause = addItem('Pause Timer', 'pause:', 'pause.fill')
+    const extendFive = addItem('Add 5 Minutes', 'extendFive:', 'plus')
+    const extendTen = addItem('Add 10 Minutes', 'extendTen:', 'plus')
+    menu.addItem($.NSMenuItem.separatorItem)
+    const restart = addItem('Restart Timer…', 'restartAfterMenu:')
+    const end = addItem('End Session', 'end:', 'stop.fill')
     item.menu = menu
     const timer = $.NSTimer.timerWithTimeIntervalTargetSelectorUserInfoRepeats(0.25, target, 'tick:', null, true)
     $.NSRunLoop.mainRunLoop.addTimerForMode(timer, $.NSRunLoopCommonModes)
+    $.NSRunLoop.mainRunLoop.addTimerForMode(timer, $.NSModalPanelRunLoopMode)
     app.run
 }
 '''
@@ -304,10 +398,10 @@ class MenuStatus:
         self.active = True
         self.pending = b''
 
-    def publish(self, name, deadline, preview, total, paused_left):
+    def publish(self, name, deadline, preview, total, paused_left, *, original):
         if self.active:
             update = json.dumps(dict(name=name, deadline=deadline, preview=preview, total=total,
-                                     pausedLeft=paused_left)).encode('ascii')
+                                     pausedLeft=paused_left, original=original)).encode('ascii')
             try:
                 self.process.stdin.write(update + b'\n')
             except BrokenPipeError:
@@ -377,7 +471,7 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
     def publish():
         if menu:
             menu.publish(name, None if completed is not None else deadline, preview,
-                         total, paused_left)
+                         total, paused_left, original=seconds)
 
     try:
         publish()
@@ -421,7 +515,7 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
                     segment_start = now
                     deadline = now + paused_left
                     paused_left = None
-                elif action in ('extend5', 'extend10', 'restart') and paused_left is None:
+                elif action in ('extend5', 'extend10') or (action == 'restart' and paused_left is None):
                     if completed is not None:
                         segment_start = deadline = now
                     elif action == 'restart':
@@ -433,7 +527,10 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
                     else:
                         extension = 300 if action == 'extend5' else 600
                         total = (0 if completed is not None else total) + extension
-                        deadline += extension
+                        if paused_left is None:
+                            deadline += extension
+                        else:
+                            paused_left += extension
                     completed = ended = status = previous_left = None
                 else:
                     continue
