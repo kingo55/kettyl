@@ -2,7 +2,7 @@
 
 ![kettyl — Start in Terminal. Keep time in the menu bar. Example: kettyl 15m "Review PR".](assets/kettyl-hero.svg)
 
-kettyl is a foreground focus timer for macOS and Linux. Start a session in a terminal and get notified when time is up. On macOS, the menu bar kettle also shows progress and lets you control the session.
+kettyl is a foreground focus timer for macOS and Linux. Start a session in a terminal and get notified when time is up. The optional menu bar or panel kettle shows progress and lets you control the session.
 
 ## Install and start
 
@@ -27,7 +27,7 @@ Use the same install and timer commands. The countdown, `p` + Enter to pause/res
 
 For banners, run kettyl in your logged-in graphical session and install `notify-send` if it’s missing (`libnotify-bin` on Debian/Ubuntu, `libnotify` on Fedora/Arch). Try `notify-send kettyl "Test notification"` first, then `kettyl 0 "Linux smoke test"`. Both should request a banner; Do Not Disturb or desktop preferences can hide it. If the command is unavailable or fails, kettyl warns once and continues in the terminal. Press Enter after completion to dismiss pending reminders.
 
-**Optional panel kettle:** install GTK 3, PyGObject for the system Python, and the `AyatanaAppIndicator3` typelib. Use Plasma’s System Tray or enable an AppIndicator-compatible GNOME Shell extension. Start `kettyl 5m "Panel test"` and open the kettle menu for the session name, remaining time, Pause/Resume, Add 5 Minutes, and End Session. Without a compatible host or the optional libraries, kettyl stays terminal-only. Use `--no-menu` to skip the indicator explicitly.
+**Optional panel kettle:** install GTK 3, PyGObject for the system Python, and either the `AyatanaAppIndicator3` or `AppIndicator3` typelib. On Arch, the packages are `python-gobject`, `gtk3`, and `libayatana-appindicator` (or `libappindicator`). Use Plasma’s System Tray or enable an AppIndicator-compatible GNOME Shell extension. The kettle shows a progress ring; click it for remaining time, Pause/Resume, Add 5 Minutes, and End Session. If the panel menu is unavailable on your desktop, kettyl prints a one-line hint and continues in the terminal. Use `--no-menu` to skip the indicator and hint.
 
 ## Running and finishing
 
@@ -43,7 +43,7 @@ macOS menu controls:
 
 In an interactive terminal, type `p` and press Enter to pause or resume, including with `--no-menu`. While paused, elapsed time stops accumulating, and countdown sounds and alerts stop. Resume to get a new finish estimate or to use **Restart Timer…**. Keep kettyl running during the break; a paused session can’t be restored after quitting.
 
-Ctrl-C cancels a running or paused timer. At zero, kettyl prints a completion message and requests a notification. By default it repeats the alert twice, 30 seconds apart. The menu stays at **Done** for 30 seconds or until the last reminder, whichever is later, unless you extend, restart, or dismiss it. Press Enter in Terminal to dismiss. Use `--no-menu` to skip the menu and its extra holding time, not the alerts.
+Ctrl-C cancels a running or paused timer. At zero, kettyl prints a completion message and requests a notification. By default it repeats the alert twice, 30 seconds apart. When visible, the menu stays at **Done** for 30 seconds or until the last reminder, whichever is later, unless you extend, restart, or dismiss it. Press Enter in Terminal to dismiss. Use `--no-menu` to skip the menu and its extra holding time, not the alerts.
 
 ## Working with agents
 
