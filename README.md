@@ -25,7 +25,7 @@ Run `kettyl` without arguments for the default 25 minutes. Durations are whole n
 
 Use the same install and timer commands. The countdown, `p` + Enter to pause/resume, reminders, and session history work without a panel icon or shell extension.
 
-For banners, run kettyl in your logged-in graphical session and install `notify-send` if it’s missing (`libnotify-bin` on Debian/Ubuntu, `libnotify` on Fedora/Arch). Try `notify-send kettyl "Test notification"` first, then `kettyl 0 "Linux smoke test"`. Both should request a banner; Do Not Disturb or desktop preferences can hide it. If the command is unavailable or fails, kettyl warns once and continues in the terminal. Press Enter after completion to dismiss pending reminders.
+For banners, run kettyl in your logged-in graphical session and install `notify-send` if it’s missing (`libnotify-bin` on Debian/Ubuntu, `libnotify` on Fedora/Arch). Try `notify-send -a kettyl kettyl "Test notification"` first, then `kettyl 0 "Linux smoke test"`. Both request a banner attributed to **kettyl**; Do Not Disturb or desktop preferences can hide it. If the command is unavailable or fails, kettyl warns once and continues with terminal messages and any enabled sounds. Press Enter after completion to dismiss pending reminders.
 
 **Optional panel kettle:** install GTK 3, PyGObject for the system Python, and either the `AyatanaAppIndicator3` or `AppIndicator3` typelib. On Arch, the packages are `python-gobject`, `gtk3`, and `libayatana-appindicator` (or `libappindicator`). Use Plasma’s System Tray or enable an AppIndicator-compatible GNOME Shell extension. The kettle shows a progress ring; click it for remaining time, Pause/Resume, Add 5 Minutes, and End Session. If the panel menu is unavailable on your desktop, kettyl prints a one-line hint and continues in the terminal. Use `--no-menu` to skip the indicator and hint.
 
@@ -68,7 +68,7 @@ interval = 30
 log_sessions = yes
 ```
 
-`interval` is seconds between reminders; `reminders = 0` keeps only the completion alert. With sound on, the final five seconds each get a Pop on macOS or an interactive terminal bell on Linux. `sound = no` mutes the countdown and requests silent notifications.
+`interval` is seconds between reminders; `reminders = 0` keeps only the completion alert. With sound on, the final five seconds each get a Pop on macOS or a short sound-theme cue on Linux. Linux uses `paplay` or `pw-play` for countdown, completion, and reminder sounds, even when output is captured; without a player or sound file it falls back to the bell in an interactive terminal. `sound = no` mutes the cues and alerts.
 
 History is local: `~/.local/state/kettyl/sessions.jsonl` (or `$XDG_STATE_HOME/kettyl/sessions.jsonl`). Each line records the final label, UTC start/end times, original planned seconds, accumulated active seconds and completed/cancelled status. Pauses don’t create separate entries or count as active time; neither does waiting at **Done**. Extensions and restarts share one entry, so active time can exceed planned time. End the current timer and start a new one when switching tasks so the time stays under the right label. Terminal output escapes control characters in labels without changing the saved label. Set `log_sessions = no` to stop writing new entries.
 

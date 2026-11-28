@@ -5,15 +5,18 @@ import configparser
 import json
 import math
 from datetime import datetime, timezone
+from functools import lru_cache
 from html import escape
 import plistlib
 import os
 from pathlib import Path
 import re
 import select
+import shutil
 import subprocess
 import sys
 import tempfile
+from threading import Thread
 import time
 
 
@@ -102,9 +105,9 @@ def desktop_notify(message, sound):
         command = ['open', '-n', '-W', '-a', notification_app(), '--args',
                    'sound' if sound else 'silent', message]
     elif sys.platform.startswith('linux'):
-        hint = 'string:sound-name:bell' if sound else 'boolean:suppress-sound:true'
         # Notification bodies support markup; labels should always be literal.
-        command = ['notify-send', '-h', hint, '--', 'kettyl', escape(message, quote=False)]
+        command = ['notify-send', '-a', 'kettyl', '-h', 'boolean:suppress-sound:true',
+                   '--', 'kettyl', escape(message, quote=False)]
     else:
         raise ValueError('desktop notifications require macOS or Linux')
     # The helper may echo its arguments on error; report failures ourselves.
@@ -676,9 +679,49 @@ def menu_status(enabled):
             process.terminate()
 
 
+@lru_cache(maxsize=1)
+def linux_sound_commands():
+    player = shutil.which('paplay') or shutil.which('pw-play')
+    if not player:
+        return None, None
+    home = os.environ.get('XDG_DATA_HOME') or Path.home() / '.local/share'
+    system = (os.environ.get('XDG_DATA_DIRS') or '/usr/local/share:/usr/share').split(os.pathsep)
+    roots = [Path(root) / 'sounds' for root in (home, *system) if os.path.isabs(root)]
+
+    def command(*names):
+        for name in names:
+            for root in roots:
+                for sample in sorted(root.glob(f'*/stereo/{name}.*')):
+                    if sample.suffix in ('.oga', '.ogg', '.wav') and sample.is_file():
+                        return [player, sample]
+        return None
+
+    return (command('bell', 'bell-window-system'),
+            command('complete', 'completion-success', 'dialog-information'))
+
+
+def play_linux_sound(completion=False):
+    cue, alert = linux_sound_commands()
+    command = alert if completion else cue
+    if command:
+        try:
+            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError:
+            pass
+        else:
+            # Reap without holding the timer open for the last sound.
+            Thread(target=process.wait, daemon=True).start()
+            return
+    if sys.stdout.isatty():
+        print('\a', end='', flush=True)
+
+
 def play_countdown_cue():
     if sys.platform == 'darwin':
         subprocess.Popen(['/usr/bin/afplay', '/System/Library/Sounds/Pop.aiff'])
+    elif sys.platform.startswith('linux'):
+        play_linux_sound()
     elif sys.stdout.isatty():
         print('\a', end='', flush=True)
 
@@ -704,6 +747,8 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
         nonlocal desktop_enabled
         display = terminal_text(message)
         print(f'\033[7m{display}\033[0m' if terminal else display, flush=True)
+        if sound and sys.platform.startswith('linux'):
+            play_linux_sound(completion=True)
         if desktop_enabled:
             try:
                 desktop_notify(message, sound)
