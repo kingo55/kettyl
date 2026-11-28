@@ -5,15 +5,18 @@ import configparser
 import json
 import math
 from datetime import datetime, timezone
+from functools import lru_cache
 from html import escape
 import plistlib
 import os
 from pathlib import Path
 import re
 import select
+import shutil
 import subprocess
 import sys
 import tempfile
+from threading import Thread
 import time
 
 
@@ -102,9 +105,9 @@ def desktop_notify(message, sound):
         command = ['open', '-n', '-W', '-a', notification_app(), '--args',
                    'sound' if sound else 'silent', message]
     elif sys.platform.startswith('linux'):
-        hint = 'string:sound-name:bell' if sound else 'boolean:suppress-sound:true'
         # Notification bodies support markup; labels should always be literal.
-        command = ['notify-send', '-h', hint, '--', 'kettyl', escape(message, quote=False)]
+        command = ['notify-send', '-a', 'kettyl', '-h', 'boolean:suppress-sound:true',
+                   '--', 'kettyl', escape(message, quote=False)]
     else:
         raise ValueError('desktop notifications require macOS or Linux')
     # The helper may echo its arguments on error; report failures ourselves.
@@ -397,15 +400,79 @@ function run(args) {
 '''
 
 
+LINUX_RING_STEPS = 32
+
+
+def linux_ring_step(remaining, total):
+    return int(LINUX_RING_STEPS * (1 - min(1, max(0, remaining / total)))) if total else LINUX_RING_STEPS
+
+
+def linux_tray_svg(step):
+    ring = 'cx="16" cy="16" r="14"'
+    arc = ''
+    if step == LINUX_RING_STEPS:
+        arc = f'<circle {ring}/>'
+    elif step > 0:
+        angle = math.tau * step / LINUX_RING_STEPS
+        x, y = 16 + 14 * math.sin(angle), 16 - 14 * math.cos(angle)
+        arc = f'<path d="M16 2A14 14 0 {int(step > LINUX_RING_STEPS / 2)} 1 {x:.2f} {y:.2f}"/>'
+    return ('<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">\n'
+            '<g fill="none" stroke="#ed8b26" stroke-width="2.5" stroke-linecap="round">'
+            f'<circle {ring} stroke-width="0.75"/>{arc}</g>\n'
+            + KETTLE_ART.replace('currentColor', '#ed8b26') + '\n</svg>\n')
+
+
+def warn_panel(reason, *, clear=False):
+    # If the helper couldn't check for a display, use the usual display environment.
+    if reason == 'headless' or (reason in ('pygobject', 'gtk', 'startup') and
+                                not (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY'))):
+        return False
+    missing = {'pygobject': 'PyGObject', 'gtk': 'GTK 3 typelib',
+               'indicator': 'AyatanaAppIndicator3/AppIndicator3 typelib'}.get(reason)
+    if missing:
+        hint = f'{missing} missing; install PyGObject, GTK 3 and libayatana-appindicator (or libappindicator)'
+    elif reason == 'no-host':
+        hint = 'no StatusNotifier tray host registered; enable one (GNOME needs an AppIndicator extension)'
+    else:
+        hint = 'tray helper failed to start; check your desktop tray setup'
+    if clear:
+        print('\r\033[K', end='', flush=True)
+    print('kettyl: ' + terminal_text(f'panel menu unavailable: {hint}; use --no-menu to silence.'),
+          file=sys.stderr)
+    return True
+
+
 def linux_menu_helper():
-    import gi
-    gi.require_version('Gtk', '3.0')
-    gi.require_version('AyatanaAppIndicator3', '0.1')
-    from gi.repository import AyatanaAppIndicator3 as Indicator, Gio, GLib, Gtk
+    def send(action, **data):
+        print(json.dumps(dict(action=action, **data)), flush=True)
+
+    try:
+        import gi
+    except ImportError:
+        send('unavailable', reason='pygobject')
+        return
+    try:
+        gi.require_version('Gtk', '3.0')
+        from gi.repository import Gtk
+    except (ImportError, ValueError):
+        send('unavailable', reason='gtk')
+        return
+    if not Gtk.init_check()[0]:
+        send('unavailable', reason='headless')
+        return
+    try:
+        gi.require_version('AyatanaAppIndicator3', '0.1')
+        from gi.repository import AyatanaAppIndicator3 as Indicator
+    except (ImportError, ValueError):
+        try:
+            gi.require_version('AppIndicator3', '0.1')
+            from gi.repository import AppIndicator3 as Indicator
+        except (ImportError, ValueError):
+            send('unavailable', reason='indicator')
+            return
+    from gi.repository import Gio, GLib
     import signal
 
-    if not Gtk.init_check()[0]:
-        return
     watcher_name = 'org.kde.StatusNotifierWatcher'
     watcher = Gio.DBusProxy.new_for_bus_sync(
         Gio.BusType.SESSION, Gio.DBusProxyFlags.DO_NOT_AUTO_START, None,
@@ -423,20 +490,20 @@ def linux_menu_helper():
         return reply.unpack()[0]
 
     if not has_host():
+        send('unavailable', reason='no-host')
         return
 
-    def send(action):
-        print(json.dumps({'action': action}), flush=True)
-
     def quit_menu(*_):
-        Gtk.main_quit()
+        if Gtk.main_level():
+            Gtk.main_quit()
         return False
 
     GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, quit_menu)
     with tempfile.TemporaryDirectory(prefix='kettyl-indicator-') as tmp:
-        icon = Path(tmp) / 'kettyl.svg'
-        icon.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">'
-                        + KETTLE_ART.replace('currentColor', '#ed8b26') + '</svg>')
+        root = Path(tmp)
+        last_step = frame = 0
+        icon = root / 'kettyl-0.svg'
+        icon.write_text(linux_tray_svg(last_step))
         indicator = Indicator.Indicator.new(f'kettyl-{os.getpid()}', str(icon),
                                             Indicator.IndicatorCategory.APPLICATION_STATUS)
         indicator.set_title('kettyl')
@@ -462,10 +529,12 @@ def linux_menu_helper():
         pending = b''
 
         def render():
+            nonlocal last_step, frame, icon
             if state is not None:
                 paused = state['pausedLeft']
                 deadline = state['deadline']
                 if deadline is None:
+                    left = 0
                     text = 'Done'
                 else:
                     left = paused if paused is not None else deadline - time.monotonic()
@@ -473,6 +542,15 @@ def linux_menu_helper():
                     text = f'{minutes}:{seconds:02}' + (' paused' if paused is not None else ' left')
                 if timing.get_label() != text:
                     timing.set_label(text)
+                step = linux_ring_step(left, state['total'])
+                if step != last_step:
+                    # The tray host may cache the icon by path.
+                    frame += 1
+                    updated = root / f'kettyl-{frame}.svg'
+                    updated.write_text(linux_tray_svg(step))
+                    indicator.set_icon_full(str(updated), 'kettyl')
+                    icon.unlink()
+                    icon, last_step = updated, step
             return True
 
         def read_state(fd, _condition):
@@ -494,17 +572,17 @@ def linux_menu_helper():
             return True
 
         def host_changed(*_):
-            if not has_host():
-                quit_menu()
+            if has_host():
+                return True
+            send('unavailable', reason='no-host')
+            return quit_menu()
 
         def connection_changed(_indicator, connected):
-            if connected:
-                if has_host():
+            if host_changed():
+                if connected:
                     send('ready')
                 else:
                     quit_menu()
-            else:
-                quit_menu()
 
         watcher.connect('notify::g-name-owner', host_changed)
         watcher.connect('g-properties-changed', host_changed)
@@ -550,7 +628,7 @@ class MenuStatus:
         if not chunk:
             self.active = False
             self.latest = None
-            return []
+            return [] if self.ready else [{'action': 'unavailable', 'reason': 'startup'}]
         *lines, self.pending = (self.pending + chunk).split(b'\n')
         actions = []
         for line in lines:
@@ -560,6 +638,11 @@ class MenuStatus:
                 if self.latest is not None:
                     self.send(self.latest)
                     self.latest = None
+            elif message['action'] == 'unavailable':
+                if not self.ready:
+                    self.active = False
+                    self.latest = None
+                    return [message]
             elif self.ready:
                 actions.append(message)
         return actions
@@ -588,6 +671,7 @@ def menu_status(enabled):
     except OSError:
         if not linux:
             raise
+        warn_panel('startup')
         yield None
         return
     with process:
@@ -597,9 +681,49 @@ def menu_status(enabled):
             process.terminate()
 
 
+@lru_cache(maxsize=1)
+def linux_sound_commands():
+    player = shutil.which('paplay') or shutil.which('pw-play')
+    if not player:
+        return None, None
+    home = os.environ.get('XDG_DATA_HOME') or Path.home() / '.local/share'
+    system = (os.environ.get('XDG_DATA_DIRS') or '/usr/local/share:/usr/share').split(os.pathsep)
+    roots = [Path(root) / 'sounds' for root in (home, *system) if os.path.isabs(root)]
+
+    def command(*names):
+        for name in names:
+            for root in roots:
+                for sample in sorted(root.glob(f'*/stereo/{name}.*')):
+                    if sample.suffix in ('.oga', '.ogg', '.wav') and sample.is_file():
+                        return [player, sample]
+        return None
+
+    return (command('bell', 'bell-window-system'),
+            command('complete', 'completion-success', 'dialog-information'))
+
+
+def play_linux_sound(completion=False):
+    cue, alert = linux_sound_commands()
+    command = alert if completion else cue
+    if command:
+        try:
+            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError:
+            pass
+        else:
+            # Reap without holding the timer open for the last sound.
+            Thread(target=process.wait, daemon=True).start()
+            return
+    if sys.stdout.isatty():
+        print('\a', end='', flush=True)
+
+
 def play_countdown_cue():
     if sys.platform == 'darwin':
         subprocess.Popen(['/usr/bin/afplay', '/System/Library/Sounds/Pop.aiff'])
+    elif sys.platform.startswith('linux'):
+        play_linux_sound()
     elif sys.stdout.isatty():
         print('\a', end='', flush=True)
 
@@ -625,6 +749,8 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
         nonlocal desktop_enabled
         display = terminal_text(message)
         print(f'\033[7m{display}\033[0m' if terminal else display, flush=True)
+        if sound and sys.platform.startswith('linux'):
+            play_linux_sound(completion=True)
         if desktop_enabled:
             try:
                 desktop_notify(message, sound)
@@ -663,8 +789,13 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
                 if interactive and (reminders or (menu and menu.visible)):
                     print('Press Enter to dismiss reminders.', flush=True)
 
+            redraw = False
             for message in actions:
                 action = message['action']
+                if action == 'unavailable':
+                    redraw = warn_panel(message.get('reason', 'startup'), clear=terminal and
+                                        paused_left is None and previous_left is not None)
+                    continue
                 if action == 'toggle':
                     action = 'pause' if paused_left is None else 'resume'
                 if action == 'end':
@@ -719,12 +850,11 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
                 wake_at = None
             elif completed is None:
                 left = max(1, math.ceil(deadline - now))
-                if left != previous_left:
-                    if sound and left <= 5:
-                        play_countdown_cue()
-                    if terminal:
-                        print(f'\r{left // 60:02}:{left % 60:02} remaining\033[K', end='', flush=True)
-                    previous_left = left
+                if left != previous_left and sound and left <= 5:
+                    play_countdown_cue()
+                if terminal and (left != previous_left or redraw):
+                    print(f'\r{left // 60:02}:{left % 60:02} remaining\033[K', end='', flush=True)
+                previous_left = left
                 wake_at = deadline - (left - 1)
             else:
                 reminder_at = completed + next_reminder * interval

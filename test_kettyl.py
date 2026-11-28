@@ -22,7 +22,7 @@ class LinuxNotificationTests(unittest.TestCase):
         message = name + ' complete.'
         body = '--help &lt;b&gt;Tea &amp; coffee&lt;/b&gt; "茶" 👩‍💻\nSecond line complete.'
         for helper, sound in (('success', True), ('success', False),
-                              ('missing', False), ('failing', False)):
+                              ('missing', False), ('failing', False), ('failing', True)):
             with self.subTest(helper=helper, sound=sound), ExitStack() as stack:
                 root = Path(stack.enter_context(TemporaryDirectory()))
                 capture = root / 'notifications'
@@ -42,6 +42,7 @@ class LinuxNotificationTests(unittest.TestCase):
                 stack.enter_context(patch.object(kettyl.sys, 'platform', 'linux'))
                 stack.enter_context(patch.object(kettyl.sys, 'argv', ['kettyl', '--', '0', name]))
                 stack.enter_context(patch.object(kettyl.sys, 'stdin', io.StringIO()))
+                play = stack.enter_context(patch.object(kettyl, 'play_linux_sound'))
                 clock = stack.enter_context(patch.object(kettyl.time, 'monotonic', return_value=0))
                 stack.enter_context(patch.object(kettyl.time, 'sleep',
                                                 side_effect=lambda delay: setattr(
@@ -53,11 +54,13 @@ class LinuxNotificationTests(unittest.TestCase):
                 complete = message.replace('\n', r'\n')
                 self.assertEqual(stdout.getvalue().splitlines()[1:],
                                  [complete, 'Reminder 1/1: ' + complete])
+                self.assertEqual(play.call_count, 2 if sound else 0)
+                if sound:
+                    play.assert_called_with(completion=True)
                 if helper == 'missing':
                     self.assertFalse(capture.exists())
                 else:
-                    hint = 'string:sound-name:bell' if sound else 'boolean:suppress-sound:true'
-                    prefix = ['-h', hint, '--', 'kettyl']
+                    prefix = ['-a', 'kettyl', '-h', 'boolean:suppress-sound:true', '--', 'kettyl']
                     expected = [*prefix, body]
                     if helper == 'success':
                         expected += [*prefix, 'Reminder 1/1: ' + body]
@@ -72,15 +75,53 @@ class LinuxNotificationTests(unittest.TestCase):
                 self.assertEqual((record['name'], record['status'], record['planned_seconds'],
                                   record['elapsed_seconds']), (name, 'completed', 0, 0))
 
+    def test_countdown_plays_without_tty_and_falls_back_if_player_disappears(self):
+        with TemporaryDirectory() as tmp, ExitStack() as stack:
+            root = Path(tmp)
+            player = root / 'pw-play'
+            player.touch(mode=0o700)
+            sample = root / 'sounds/freedesktop/stereo/bell.oga'
+            sample.parent.mkdir(parents=True)
+            sample.touch()
+            stack.enter_context(patch.dict(kettyl.os.environ, PATH=tmp, XDG_DATA_DIRS=tmp,
+                                           XDG_DATA_HOME=tmp + '/unused'))
+            stack.enter_context(patch.object(kettyl.sys, 'platform', 'linux'))
+            popen = stack.enter_context(patch.object(kettyl.subprocess, 'Popen'))
+            reaper = stack.enter_context(patch.object(kettyl, 'Thread'))
+            stdout = stack.enter_context(redirect_stdout(io.StringIO()))
+            kettyl.linux_sound_commands.cache_clear()
+            self.addCleanup(kettyl.linux_sound_commands.cache_clear)
+
+            kettyl.play_countdown_cue()
+            popen.assert_called_once_with([str(player), sample], stdin=subprocess.DEVNULL,
+                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                          start_new_session=True)
+            reaper.assert_called_once_with(target=popen.return_value.wait, daemon=True)
+            reaper.return_value.start.assert_called_once_with()
+            self.assertEqual(stdout.getvalue(), '')
+
+            player.unlink()
+            popen.side_effect = FileNotFoundError
+            with patch.object(stdout, 'isatty', return_value=True):
+                kettyl.play_countdown_cue()
+            self.assertEqual(popen.call_count, 2)
+            self.assertEqual(stdout.getvalue(), '\a')
+
 
 class LinuxMenuTests(unittest.TestCase):
     def test_optional_helper_launch(self):
         with patch.object(kettyl.sys, 'platform', 'linux'), \
-                patch.dict(os.environ, DBUS_SESSION_BUS_ADDRESS='unix:path=/example'), \
+                patch.dict(os.environ, DBUS_SESSION_BUS_ADDRESS='unix:path=/example', DISPLAY=':0'), \
+                redirect_stderr(io.StringIO()) as stderr, \
                 patch.object(kettyl.subprocess, 'Popen') as start:
             with kettyl.menu_status(False) as menu:
                 self.assertIsNone(menu)
             start.assert_not_called()
+            with patch.dict(os.environ, DBUS_SESSION_BUS_ADDRESS=''):
+                with kettyl.menu_status(True) as menu:
+                    self.assertIsNone(menu)
+            start.assert_not_called()
+            self.assertEqual(stderr.getvalue(), '')
             with kettyl.menu_status(True) as menu:
                 self.assertFalse(menu.visible)
             self.assertEqual(start.call_args.args[0][1:],
@@ -89,8 +130,26 @@ class LinuxMenuTests(unittest.TestCase):
             start.side_effect = FileNotFoundError
             with kettyl.menu_status(True) as menu:
                 self.assertIsNone(menu)
+            warning, = stderr.getvalue().splitlines()
+            self.assertTrue(warning.startswith('kettyl: '))
+            self.assertIn('tray helper', warning)
 
-    def exercise_session(self, events):
+    def test_progress_ring_steps_and_geometry(self):
+        for remaining, total, step in ((33, 32, 0), (32, 32, 0), (31.5, 32, 0), (31, 32, 1),
+                                       (16, 32, 16), (0.5, 32, 31), (0, 32, 32),
+                                       (-1, 32, 32), (0, 0, 32)):
+            with self.subTest(remaining=remaining, total=total):
+                self.assertEqual(kettyl.linux_ring_step(remaining, total), step)
+        empty = kettyl.linux_tray_svg(0)
+        self.assertIn('cx="16" cy="16" r="14" stroke-width="0.75"', empty)
+        self.assertNotIn('M16 2A', empty)
+        self.assertIn('M16 2A14 14 0 0 1 30.00 16.00', kettyl.linux_tray_svg(8))
+        self.assertIn('M16 2A14 14 0 1 1 2.00 16.00', kettyl.linux_tray_svg(24))
+        full = kettyl.linux_tray_svg(32)
+        self.assertIn('<circle cx="16" cy="16" r="14"/>', full)
+        self.assertNotIn('M16 2A', full)
+
+    def exercise_session(self, events, *, terminal=False):
         with ExitStack() as stack:
             read_fd, write_fd = os.pipe()
             reader = stack.enter_context(os.fdopen(read_fd, 'rb', buffering=0))
@@ -102,7 +161,10 @@ class LinuxMenuTests(unittest.TestCase):
                                             side_effect=lambda delay: setattr(
                                                 clock, 'return_value', clock.return_value + delay)))
             stack.enter_context(patch.object(kettyl.sys, 'stdin', io.StringIO()))
+            stack.enter_context(patch.dict(os.environ, DISPLAY=':0'))
             stdout = stack.enter_context(redirect_stdout(io.StringIO()))
+            stack.enter_context(patch.object(stdout, 'isatty', return_value=terminal))
+            stderr = stack.enter_context(redirect_stderr(io.StringIO()))
             notify = stack.enter_context(patch.object(kettyl, 'desktop_notify'))
             log = stack.enter_context(patch.object(kettyl, 'log_session'))
             events = iter(events)
@@ -116,9 +178,10 @@ class LinuxMenuTests(unittest.TestCase):
                     if action == 'ready':
                         self.assertEqual(snapshots.getvalue(), b'')
                     if action is None:
-                        writer.close()  # missing dependency, no host or a disappearing host
+                        writer.close()
                     else:
-                        writer.write(json.dumps({'action': action}).encode() + b'\n')
+                        message = {'action': action} if isinstance(action, str) else action
+                        writer.write(json.dumps(message).encode() + b'\n')
                     event = next(events, None)
                     self.assertIn(reader, readers)
                     return [reader], [], []
@@ -130,25 +193,45 @@ class LinuxMenuTests(unittest.TestCase):
             kettyl.run_session('Tea', 0, 3, 'Tea', False, 0, 1, True, menu)
             self.assertIsNone(event)
             notify.assert_called_once_with('Tea complete.', False)
-            self.assertEqual(stdout.getvalue().splitlines()[-1], 'Tea complete.')
+            self.assertIn('Tea complete.', stdout.getvalue().splitlines()[-1])
             log.assert_called_once()
-            return clock.return_value, [json.loads(line) for line in snapshots.getvalue().splitlines()]
+            states = [json.loads(line) for line in snapshots.getvalue().splitlines()]
+            return clock.return_value, states, stdout.getvalue(), stderr.getvalue()
 
     def test_ready_helper_can_pause_resume_extend_and_dismiss(self):
-        elapsed, states = self.exercise_session(
+        elapsed, states, _, stderr = self.exercise_session(
             [(0.5, 'ready'), (1, 'toggle'), (2, 'toggle'), (3, 'extend5'), (305, 'end')])
         self.assertEqual(elapsed, 305)
+        self.assertEqual(stderr, '')
         self.assertEqual([(s['name'], s['deadline'], s['pausedLeft']) for s in states],
                          [('Tea', 3, None), ('Tea', 3, 2), ('Tea', 4, None),
                           ('Tea', 304, None), ('Tea', None, None)])
 
     def test_only_visible_menu_holds_completion_and_host_loss_ends_hold(self):
-        for events, elapsed, published in (([], 3, 0), ([(1, None)], 3, 0),
-                                          ([(0.5, 'ready'), (4, None)], 4, 2)):
+        for events, elapsed, published in (([], 3, 0), ([(0.5, 'ready'), (4, None)], 4, 2)):
             with self.subTest(events=events):
-                end, states = self.exercise_session(events)
+                end, states, _, stderr = self.exercise_session(events)
                 self.assertEqual(end, elapsed)
                 self.assertEqual(len(states), published)
+                self.assertEqual(stderr, '')
+
+    def test_panel_unavailable_warns_once_and_redraws_countdown(self):
+        for reason, fact in ((None, 'tray helper'), ('pygobject', 'PyGObject'),
+                             ('gtk', 'GTK 3'), ('indicator', 'libappindicator'),
+                             ('no-host', 'no StatusNotifier tray host'), ('headless', None)):
+            with self.subTest(reason=reason):
+                event = None if reason is None else {'action': 'unavailable', 'reason': reason}
+                end, states, stdout, stderr = self.exercise_session([(0.5, event)], terminal=True)
+                self.assertEqual((end, states), (3, []))
+                if fact:
+                    warning, = stderr.splitlines()
+                    self.assertTrue(warning.startswith('kettyl: '))
+                    self.assertIn(fact, warning)
+                    first = '\r00:03 remaining\033[K'
+                    self.assertIn(first + '\r\033[K' + first, stdout)
+                else:
+                    self.assertEqual(stderr, '')
+                    self.assertEqual(stdout.count('00:03 remaining'), 1)
 
 
 class NotificationFailureTests(unittest.TestCase):
@@ -210,6 +293,7 @@ class PauseTests(unittest.TestCase):
                 clock = stack.enter_context(patch.object(kettyl.time, 'monotonic', return_value=0))
                 notify = stack.enter_context(patch.object(kettyl, 'desktop_notify'))
                 cue = stack.enter_context(patch.object(kettyl, 'play_countdown_cue'))
+                stack.enter_context(patch.object(kettyl, 'play_linux_sound'))
                 menu = Mock(active=True)
                 extension = 300 if extend else 0
                 events = [(6.5, {'action': 'pause'})]
