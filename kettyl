@@ -157,7 +157,7 @@ function run(args) {
     stream.open
     const menu = $.NSMenu.alloc.initWithTitle('kettyl')
     menu.autoenablesItems = false
-    const info = menu.addItemWithTitleActionKeyEquivalent('Focus session', null, '')
+    const info = menu.addItemWithTitleActionKeyEquivalent('Focus session', 'editAfterMenu:', '')
     info.enabled = false
     const timing = menu.addItemWithTitleActionKeyEquivalent('', null, '')
     timing.enabled = false
@@ -182,7 +182,9 @@ function run(args) {
     }
 
     function updateSessionTitle() {
-        info.attributedTitle = coloredTitle(state.name || 'Focus session')
+        const name = state.name || 'Focus session'
+        info.attributedTitle = coloredTitle(name + '  ✎')
+        info.setAccessibilityLabel('Edit session: ' + name)
     }
 
     function send(action, name) {
@@ -231,7 +233,7 @@ function run(args) {
             render()
             item.button.toolTip = state.preview
             updateSessionTitle()
-            edit.enabled = true
+            info.enabled = true
             pause.title = paused ? 'Resume Timer' : 'Pause Timer'
             pause.image = symbol(paused ? 'play.fill' : 'pause.fill')
             pause.enabled = !done
@@ -378,7 +380,7 @@ function run(args) {
         entry.target = target
         return entry
     }
-    const edit = addItem('Edit Session…', 'editAfterMenu:', 'pencil')
+    info.target = target
     menu.addItem($.NSMenuItem.separatorItem)
     const pause = addItem('Pause Timer', 'pause:', 'pause.fill')
     const extendFive = addItem('Add 5 Minutes', 'extendFive:', 'plus')
