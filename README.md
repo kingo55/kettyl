@@ -72,6 +72,62 @@ log_sessions = yes
 
 History is local: `~/.local/state/kettyl/sessions.jsonl` (or `$XDG_STATE_HOME/kettyl/sessions.jsonl`). Each line records the final label, UTC start/end times, original planned seconds, accumulated active seconds and completed/cancelled status. Pauses don’t create separate entries or count as active time; neither does waiting at **Done**. Extensions and restarts share one entry, so active time can exceed planned time. End the current timer and start a new one when switching tasks so the time stays under the right label. Terminal output escapes control characters in labels without changing the saved label. Set `log_sessions = no` to stop writing new entries.
 
+### Webhooks
+
+kettyl can POST session events to one or more URLs. Add a `[webhook:<name>]` section per endpoint to the same config file; `url` is required (`http://` or `https://`) and `events` is an optional comma-separated list (default: all events):
+
+```ini
+[webhook:home-assistant]
+url = https://example.org/api/webhook/<id>
+events = started, paused, resumed, completed, cancelled
+```
+
+| Event | Sent when |
+| --- | --- |
+| `started` | The timer starts. |
+| `paused` / `resumed` | The timer is paused or resumed. |
+| `extended` | Time is added with **Add 5 Minutes / Add 10 Minutes**. |
+| `restarted` | The timer is restarted at its original duration. |
+| `renamed` | The session name or timer color is edited. |
+| `completed` | The time is up. |
+| `cancelled` | The session ends early: **End Session**, Ctrl-C, or a paused timer with no way to resume it. |
+
+Each request is a JSON object, sent with `Content-Type: application/json` and `User-Agent: kettyl`:
+
+| Field | Value |
+| --- | --- |
+| `event` | One of the events above. |
+| `state` | `running`, `paused`, `completed` or `cancelled`, after the event. |
+| `name` | The session label as typed, or `null`. |
+| `color` | Timer color: `blue`, `green`, `orange`, `purple`, `pink` or `teal`. Random per session; only editable from the macOS menu (**Edit Session**), where a change is sent as `renamed`. |
+| `planned_seconds` | Original duration in seconds. |
+| `elapsed_seconds` | Active seconds so far; pauses and waiting at **Done** don’t count. |
+| `remaining_seconds` | Seconds left; `0` once completed. |
+| `started_at` | UTC start time, ISO 8601. |
+| `ends_at` | Projected UTC finish time while running, otherwise `null`. |
+
+Delivery happens in the background and never slows the timer. Requests time out after 5 seconds and aren’t retried. If a webhook fails, kettyl prints one warning per webhook per session (naming the section, never the URL) and keeps sending later events. Quitting waits up to 5 seconds for pending events, so a `cancelled` or `completed` event isn’t lost.
+
+The URL is a secret, because webhook URLs usually contain an access id. Run `chmod 600 ~/.config/kettyl/config.ini`. Session labels are sent to the URL too, so don’t point a webhook at a service you wouldn’t trust with them.
+
+**Home Assistant example:** create an automation trigger of type Webhook, then use `https://<host>/api/webhook/<webhook_id>` as the URL. A trigger-based template sensor can show the timer state:
+
+```yaml
+template:
+  - trigger:
+      - trigger: webhook
+        webhook_id: <webhook_id>
+        local_only: false
+    sensor:
+      - name: Focus timer
+        state: "{{ trigger.json.state }}"
+        attributes:
+          name: "{{ trigger.json.name }}"
+          ends_at: "{{ trigger.json.ends_at }}"
+```
+
+Home Assistant answers `200` even for an unknown webhook id, so kettyl can’t detect a wrong id; check that the sensor updates on the Home Assistant side.
+
 ## Uninstall
 
 Stop the timer, then run `rm "$HOME/.local/bin/kettyl"` to remove the installed command. If you ran it directly from the checkout, there’s no separate command to uninstall.

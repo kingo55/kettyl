@@ -16,11 +16,18 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from queue import SimpleQueue
 from threading import Thread
+import random
 import time
 
 
 DEFAULTS = {'seconds': '1500', 'sound': 'yes', 'reminders': '2', 'interval': '30', 'log_sessions': 'yes'}
+EVENTS = ('started', 'paused', 'resumed', 'extended', 'restarted', 'renamed', 'completed', 'cancelled')
+ACTION_EVENTS = {'pause': 'paused', 'resume': 'resumed', 'extend5': 'extended', 'extend10': 'extended',
+                 'restart': 'restarted', 'label': 'renamed'}
+# Timer colors in the order of `colors` in MENU_SCRIPT (the macOS helper receives an index into it).
+COLORS = ('blue', 'green', 'orange', 'purple', 'pink', 'teal')
 CONFIG = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'kettyl/config.ini'
 
 
@@ -41,12 +48,27 @@ def settings():
         pass
     cfg = parser['timer']
     unknown = set(cfg) - DEFAULTS.keys()
-    if unknown or parser.sections() != ['timer']:
+    sections = [s for s in parser.sections() if s != 'timer']
+    names = [s for s in sections if s.startswith('webhook:')]
+    if unknown or len(names) != len(sections):
         raise ValueError(f'unexpected config section or keys in {CONFIG}')
     seconds, reminders, interval = (cfg.getint(k) for k in ('seconds', 'reminders', 'interval'))
     if min(seconds, reminders) < 0 or interval < 1:
         raise ValueError('seconds/reminders must be nonnegative; interval must be positive')
-    return seconds, cfg.getboolean('sound'), reminders, interval, cfg.getboolean('log_sessions')
+    hooks = []
+    for section in names:
+        # Never echo the URL: it contains the webhook's secret id.
+        hook = parser[section]
+        if not section[8:].strip() or set(hook) - {'url', 'events'}:
+            raise ValueError(f'unexpected webhook name or keys in [{section}] in {CONFIG}')
+        url = hook.get('url')
+        if url is None or not re.fullmatch(r'https?://[!-~]+', url):
+            raise ValueError(f'[{section}] in {CONFIG} needs a url starting with http:// or https://, without spaces')
+        events = [e.strip() for e in hook['events'].split(',')] if 'events' in hook else EVENTS
+        if not set(events) <= set(EVENTS):
+            raise ValueError(f'unknown event in [{section}] in {CONFIG}; use: {", ".join(EVENTS)}')
+        hooks.append((section[8:], url, frozenset(events)))
+    return seconds, cfg.getboolean('sound'), reminders, interval, cfg.getboolean('log_sessions'), hooks
 
 
 KETTLE_ART = '''<g fill="currentColor">
@@ -169,12 +191,13 @@ function run(args) {
     const swatches = []
     let draftColor = 0
     let pending = ''
+    // Order must match COLORS in Python; the initial color index arrives as args[1].
     const colors = [
         ['Blue', $.NSColor.systemBlueColor], ['Green', $.NSColor.systemGreenColor],
         ['Orange', $.NSColor.systemOrangeColor], ['Purple', $.NSColor.systemPurpleColor],
         ['Pink', $.NSColor.systemPinkColor], ['Teal', $.NSColor.systemTealColor]
     ]
-    let colorIndex = Math.floor(Math.random() * colors.length)
+    let colorIndex = Number(args[1])
     let lastTitle
 
     function coloredTitle(text) {
@@ -190,8 +213,8 @@ function run(args) {
         info.setAccessibilityLabel('Edit session: ' + name)
     }
 
-    function send(action, name) {
-        output.writeData($(JSON.stringify({action, name}) + '\n').dataUsingEncoding($.NSUTF8StringEncoding))
+    function send(action, name, color) {
+        output.writeData($(JSON.stringify({action, name, color}) + '\n').dataUsingEncoding($.NSUTF8StringEncoding))
     }
 
     function clock(seconds) {
@@ -365,7 +388,7 @@ function run(args) {
                 lastTitle = null
                 updateSessionTitle()
                 render()
-                send('label', ObjC.unwrap(field.stringValue))
+                send('label', ObjC.unwrap(field.stringValue), colors[colorIndex][0].toLowerCase())
             }},
             'restartAfterMenu:': {types: ['void', ['id']], implementation: () => {
                 target.performSelectorWithObjectAfterDelay('confirmRestart:', null, 0)
@@ -649,13 +672,13 @@ class MenuStatus:
 
 
 @contextmanager
-def menu_status(enabled):
+def menu_status(enabled, color=COLORS[0]):
     linux = sys.platform.startswith('linux')
     if not enabled or (linux and not os.environ.get('DBUS_SESSION_BUS_ADDRESS')):
         yield None
         return
     if sys.platform == 'darwin':
-        command = ['osascript', '-l', 'JavaScript', '-e', MENU_SCRIPT, str(os.getpid())]
+        command = ['osascript', '-l', 'JavaScript', '-e', MENU_SCRIPT, str(os.getpid()), str(COLORS.index(color))]
         stderr = None
     elif linux:
         # Distro PyGObject is typically installed for the system Python, not a venv.
@@ -732,7 +755,64 @@ def finish_preview(label, finish):
     return f'{label} — finishes at {datetime.fromtimestamp(finish):%X}'
 
 
-def run_session(name, started, seconds, preview, sound, reminders, interval, logging, menu):
+class Webhooks:
+    # Delivery runs on one lazily started daemon thread so the timer never waits on the network.
+    def __init__(self, hooks):
+        self.hooks = hooks
+        self.queue = self.thread = None
+
+    def emit(self, event, payload):
+        targets = [(name, url) for name, url, events in self.hooks if event in events]
+        if not targets:
+            return
+        if self.thread is None:
+            self.queue = SimpleQueue()
+            self.thread = Thread(target=self.deliver, daemon=True)
+            self.thread.start()
+        self.queue.put((json.dumps(dict(payload, event=event)).encode(), targets))
+
+    def close(self):
+        if self.thread is not None:
+            self.queue.put(None)
+            self.thread.join(5)
+
+    def deliver(self):
+        from http.client import HTTPException
+        from urllib.error import HTTPError, URLError
+        from urllib.request import Request, urlopen
+        failed = set()
+        while True:
+            job = self.queue.get()
+            if job is None:
+                return
+            body, targets = job
+            for name, url in targets:
+                request = Request(url, body, {'Content-Type': 'application/json', 'User-Agent': 'kettyl'},
+                                  method='POST')
+                try:
+                    with urlopen(request, timeout=5):
+                        pass
+                except (OSError, HTTPException) as error:
+                    if name in failed:
+                        continue
+                    failed.add(name)
+                    # Exception text may echo the request (URL); keep only the cause.
+                    if isinstance(error, HTTPError):
+                        reason = f'HTTP {error.code}'
+                    elif isinstance(error, URLError):
+                        reason = str(error.reason)
+                    elif isinstance(error, OSError):
+                        reason = str(error)
+                    else:
+                        reason = type(error).__name__
+                    if sys.stdout.isatty():
+                        print('\r\033[K', end='', flush=True)
+                    print(f'kettyl: webhook {terminal_text(name)} failed (further failures not reported): '
+                          f'{terminal_text(reason)}', file=sys.stderr)
+
+
+def run_session(name, started, seconds, preview, sound, reminders, interval, logging, menu, *, hooks=None,
+                color=COLORS[0]):
     segment_start = time.monotonic()
     deadline = segment_start + seconds
     total = seconds
@@ -767,8 +847,24 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
             menu.publish(name, None if completed is not None else deadline, preview,
                          total, paused_left, original=seconds)
 
+    def emit(event):
+        if not hooks:
+            return
+        now = time.monotonic()
+        # A cancelled session has already banked its final active segment.
+        running = completed is None and paused_left is None and event != 'cancelled'
+        state = 'cancelled' if event == 'cancelled' else 'completed' if completed is not None \
+            else 'running' if running else 'paused'
+        active = elapsed + (min(now, deadline) - segment_start if running else 0)
+        left = 0 if completed is not None else max(0, deadline - now) if paused_left is None else paused_left
+        iso = lambda stamp: datetime.fromtimestamp(stamp, timezone.utc).isoformat()
+        hooks.emit(event, dict(state=state, name=name, color=color, planned_seconds=seconds,
+                               elapsed_seconds=round(active, 3), remaining_seconds=round(left, 3),
+                               started_at=iso(started), ends_at=iso(time.time() + left) if running else None))
+
     try:
         publish()
+        emit('started')
         if interactive:
             print('Type p and press Enter to pause or resume.', flush=True)
         while True:
@@ -785,6 +881,7 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
                 if logging and not (menu and menu.visible):
                     log_session(name, started, ended, seconds, elapsed, status)
                     logging = False
+                emit('completed')
                 notify(f'{label()} complete.')
                 if interactive and (reminders or (menu and menu.visible)):
                     print('Press Enter to dismiss reminders.', flush=True)
@@ -807,6 +904,8 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
                     return
                 if action == 'label':
                     name = message['name'].strip() or None
+                    if message.get('color') in COLORS:
+                        color = message['color']
                 elif action == 'pause' and completed is None and paused_left is None:
                     elapsed += now - segment_start
                     paused_left = deadline - now
@@ -844,6 +943,7 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
                 if action in ('pause', 'resume'):
                     print(('\r\033[K' if terminal else '') + terminal_text(preview), flush=True)
                 publish()
+                emit(ACTION_EVENTS[action])
             actions = []
 
             if paused_left is not None:
@@ -899,6 +999,8 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
     finally:
         if logging and status is not None:
             log_session(name, started, ended, seconds, elapsed, status)
+        if status == 'cancelled':
+            emit('cancelled')
 
 
 def main():
@@ -920,7 +1022,7 @@ def main():
     cli.add_argument('name', nargs='?', help='session label, e.g. "Review PR"')
     cli.add_argument('--no-menu', action='store_true', help='disable the menu bar or panel timer')
     args = cli.parse_args()
-    default, sound, reminders, interval, logging = settings()
+    default, sound, reminders, interval, logging, hooks = settings()
     seconds = default if args.seconds is None else args.seconds
     started = time.time()
     name = (args.name or '').strip() or None
@@ -929,8 +1031,15 @@ def main():
     except (ValueError, OverflowError, OSError):
         cli.error('duration exceeds the supported finish date')
     print(f'{terminal_text(preview)} ({seconds}s)', flush=True)
-    with menu_status(not args.no_menu) as menu:
-        run_session(name, started, seconds, preview, sound, reminders, interval, logging, menu)
+    webhooks = Webhooks(hooks) if hooks else None
+    color = random.choice(COLORS)
+    try:
+        with menu_status(not args.no_menu, color) as menu:
+            run_session(name, started, seconds, preview, sound, reminders, interval, logging, menu,
+                        hooks=webhooks, color=color)
+    finally:
+        if webhooks:
+            webhooks.close()
 
 
 def log_session(name, started, ended, seconds, elapsed, status):

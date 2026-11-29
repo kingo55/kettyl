@@ -1,9 +1,14 @@
 import io
 import json
 import os
+import re
 import subprocess
+import socket
 import unittest
-from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
@@ -349,7 +354,7 @@ class TerminalLabelTests(unittest.TestCase):
             stack.enter_context(patch.dict(kettyl.os.environ, XDG_STATE_HOME=root))
             stack.enter_context(patch.object(kettyl.sys, 'argv', ['kettyl', '--no-menu', '0', name]))
             stack.enter_context(patch.object(kettyl.sys, 'stdin', io.StringIO()))
-            stack.enter_context(patch.object(kettyl, 'settings', return_value=(0, False, 1, 1, True)))
+            stack.enter_context(patch.object(kettyl, 'settings', return_value=(0, False, 1, 1, True, [])))
             desktop = stack.enter_context(patch.object(kettyl, 'desktop_notify', side_effect=OSError(name)))
             clock = stack.enter_context(patch.object(kettyl.time, 'monotonic', return_value=0))
             stack.enter_context(patch.object(kettyl.time, 'sleep',
@@ -366,3 +371,185 @@ class TerminalLabelTests(unittest.TestCase):
             desktop.assert_called_once_with(name + ' complete.', False)
             record = json.loads((Path(root) / 'kettyl/sessions.jsonl').read_text())
             self.assertEqual(record['name'], name)
+
+
+SECRET = 'https://example.org/api/webhook/s3cret-id'
+
+
+@contextmanager
+def receiver():
+    posts = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers['Content-Length']))
+            posts.append((self.path, dict(self.headers), json.loads(body)))
+            self.send_response(200)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(('127.0.0.1', 0), Handler)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f'http://127.0.0.1:{server.server_port}', posts
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+class WebhookTests(unittest.TestCase):
+    def read_settings(self, text):
+        with TemporaryDirectory() as root:
+            config = Path(root) / 'config.ini'
+            config.write_text(text)
+            with patch.object(kettyl, 'CONFIG', config):
+                return kettyl.settings()
+
+    def test_config_sections(self):
+        *_, hooks = self.read_settings(f'[timer]\nseconds = 5\n[webhook:home-assistant]\nurl = {SECRET}\n'
+                                       '[webhook:b]\nurl = http://localhost:8123/x?y=1\nevents = started , completed\n')
+        self.assertEqual(hooks, [('home-assistant', SECRET, frozenset(kettyl.EVENTS)),
+                                 ('b', 'http://localhost:8123/x?y=1', frozenset({'started', 'completed'}))])
+        self.assertEqual(self.read_settings('')[-1], [])
+
+    def test_invalid_config_is_rejected_without_echoing_url(self):
+        for body in (f'url = {SECRET}\nsound = no', f'url = ftp://example.org/{SECRET[8:]}',
+                     f'url = {SECRET}\nevents = started, paused2', f'events = started', f'url = {SECRET} x',
+                     f'url = {SECRET}\nevents ='):
+            with self.subTest(body=body), self.assertRaises(ValueError) as caught:
+                self.read_settings(f'[webhook:ha]\n{body}\n')
+            self.assertIn('[webhook:ha]', str(caught.exception))
+            self.assertNotIn('s3cret', str(caught.exception))
+        for text in (f'[webhook:]\nurl = {SECRET}\n', f'[hook]\nurl = {SECRET}\n',
+                     f'[timer]\nurl = {SECRET}\n', f'[DEFAULT]\nsound = no\n[webhook:ha]\nurl = {SECRET}\n'):
+            with self.subTest(text=text), self.assertRaises(ValueError) as caught:
+                self.read_settings(text)
+            self.assertNotIn('s3cret', str(caught.exception))
+
+    def run_main(self, config, *argv):
+        with ExitStack() as stack:
+            root = stack.enter_context(TemporaryDirectory())
+            path = Path(root) / 'config.ini'
+            path.write_text('[timer]\nsound = no\nreminders = 0\n' + config)
+            stack.enter_context(patch.object(kettyl, 'CONFIG', path))
+            stack.enter_context(patch.dict(kettyl.os.environ, XDG_STATE_HOME=root))
+            stack.enter_context(patch.object(kettyl.sys, 'argv', ['kettyl', '--no-menu', *argv]))
+            stack.enter_context(patch.object(kettyl.sys, 'stdin', io.StringIO()))
+            stack.enter_context(patch.object(kettyl, 'desktop_notify'))
+            clock = stack.enter_context(patch.object(kettyl.time, 'monotonic', return_value=0))
+            stack.enter_context(patch.object(kettyl.time, 'sleep',
+                                            side_effect=lambda delay: setattr(
+                                                clock, 'return_value', clock.return_value + delay)))
+            stack.enter_context(redirect_stdout(io.StringIO()))
+            stderr = stack.enter_context(redirect_stderr(io.StringIO()))
+            kettyl.main()
+            history = [json.loads(line) for line in (Path(root) / 'kettyl/sessions.jsonl').read_text().splitlines()]
+            return stderr.getvalue(), history
+
+    def test_started_and_completed_are_delivered_in_order(self):
+        with receiver() as (base, posts):
+            stderr, history = self.run_main(f'[webhook:all]\nurl = {base}/all\n'
+                                            f'[webhook:done]\nurl = {base}/done\nevents = completed\n',
+                                            '5', 'Tea <b>')
+        self.assertEqual(stderr, '')
+        self.assertEqual([record['status'] for record in history], ['completed'])
+        self.assertEqual([(path, body['event']) for path, _, body in posts],
+                         [('/all', 'started'), ('/all', 'completed'), ('/done', 'completed')])
+        by_path = {}
+        for path, headers, body in posts:
+            by_path.setdefault(path, []).append(body)
+            self.assertEqual(headers['Content-Type'], 'application/json')
+            self.assertEqual(headers['User-Agent'], 'kettyl')
+        self.assertEqual([body['event'] for body in by_path['/all']], ['started', 'completed'])
+        self.assertEqual([body['event'] for body in by_path['/done']], ['completed'])
+        started, completed = by_path['/all']
+        self.assertIn(started['color'], kettyl.COLORS)
+        self.assertEqual((started['state'], started['elapsed_seconds'], started['remaining_seconds']),
+                         ('running', 0.0, 5.0))
+        self.assertEqual((completed['state'], completed['elapsed_seconds'], completed['remaining_seconds'],
+                          completed['ends_at']), ('completed', 5.0, 0, None))
+        for body in (started, completed):
+            self.assertEqual((body['name'], body['planned_seconds'], body['started_at'], body['color']),
+                             ('Tea <b>', 5, started['started_at'], started['color']))
+        began = datetime.fromisoformat(started['started_at'])
+        self.assertEqual(began.utcoffset(), timedelta(0))
+        self.assertAlmostEqual((datetime.fromisoformat(started['ends_at']) - began).total_seconds(), 5, delta=1)
+
+    def test_unreachable_webhook_warns_once_and_leaves_timer_alone(self):
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1', 0))
+            port = sock.getsockname()[1]
+        url = f'http://127.0.0.1:{port}/api/webhook/s3cret-id'
+        stderr, history = self.run_main(f'[webhook:down]\nurl = {url}\n', '0')
+        self.assertEqual([record['status'] for record in history], ['completed'])
+        self.assertEqual(len(stderr.splitlines()), 1)
+        self.assertTrue(stderr.startswith('kettyl: webhook down failed'))
+        self.assertNotIn('s3cret', stderr)
+        self.assertNotIn(str(port), stderr)
+
+    def run_scripted(self, events, **options):
+        with ExitStack() as stack, receiver() as (base, posts):
+            stack.enter_context(redirect_stdout(io.StringIO()))
+            stack.enter_context(patch.object(kettyl.sys, 'stdin', io.StringIO()))
+            clock = stack.enter_context(patch.object(kettyl.time, 'monotonic', return_value=0))
+            menu = Mock(active=True)
+            events = iter(events)
+            event = next(events)
+
+            def wait(readers, writers, errors, delay):
+                nonlocal event
+                wake = float('inf') if delay is None else clock.return_value + delay
+                if event[0] <= wake:
+                    clock.return_value, action = event
+                    menu.actions.return_value = [action]
+                    event = next(events, None)
+                    return [menu.process.stdout], [], []
+                clock.return_value = wake
+                return [], [], []
+
+            stack.enter_context(patch.object(kettyl.select, 'select', side_effect=wait))
+            hooks = kettyl.Webhooks([('ha', base + '/x', frozenset(kettyl.EVENTS))])
+            try:
+                kettyl.run_session('Tea', 0, 10, 'Tea', False, 0, 1, False, menu, hooks=hooks, **options)
+            finally:
+                hooks.close()
+        self.assertIsNone(event)
+        return [body for _, _, body in posts]
+
+    def test_menu_end_delivers_cancelled_with_partial_elapsed(self):
+        posts = self.run_scripted([(4, {'action': 'pause'}), (5, {'action': 'resume'}), (7, {'action': 'end'})])
+        self.assertEqual([body['event'] for body in posts], ['started', 'paused', 'resumed', 'cancelled'])
+        self.assertEqual([(body['state'], body['elapsed_seconds'], body['remaining_seconds'], body['ends_at'] is None)
+                          for body in posts],
+                         [('running', 0.0, 10.0, False), ('paused', 4.0, 6.0, True), ('running', 4.0, 6.0, False),
+                          ('cancelled', 6.0, 4.0, True)])
+
+    def test_color_is_in_payloads_and_follows_label_actions(self):
+        posts = self.run_scripted([(1, {'action': 'label', 'name': 'Tea', 'color': 'teal'}),
+                                   (2, {'action': 'label', 'name': 'Tea', 'color': 'mauve'}),
+                                   (3, {'action': 'label', 'name': 'Tea'}),
+                                   (4, {'action': 'label', 'name': 'Tea', 'color': 'pink'}),
+                                   (5, {'action': 'end'})], color='green')
+        self.assertEqual([(body['event'], body['color']) for body in posts],
+                         [('started', 'green'), ('renamed', 'teal'), ('renamed', 'teal'), ('renamed', 'teal'),
+                          ('renamed', 'pink'), ('cancelled', 'pink')])
+
+    def test_color_defaults_and_helper_arguments(self):
+        self.assertEqual(self.run_scripted([(1, {'action': 'end'})])[0]['color'], kettyl.COLORS[0])
+        names = re.findall(r"\['(\w+)', \$\.NSColor\.system\w+Color\]", kettyl.MENU_SCRIPT)
+        self.assertEqual([name.lower() for name in names], list(kettyl.COLORS))
+        with patch.object(kettyl.sys, 'platform', 'darwin'), patch.object(kettyl.subprocess, 'Popen') as start:
+            with kettyl.menu_status(True, 'pink'):
+                pass
+        self.assertEqual(start.call_args.args[0][-2:], [str(os.getpid()), '4'])
+
+    def test_no_thread_without_subscribed_hooks(self):
+        hooks = kettyl.Webhooks([('ha', SECRET, frozenset({'completed'}))])
+        hooks.emit('started', {})
+        hooks.close()
+        self.assertIsNone(hooks.thread)
