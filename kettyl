@@ -225,17 +225,17 @@ function run(args) {
         if ($.getppid() !== parent) app.terminate(null)
         if (!state) return
         const done = state.deadline === null
-        const remaining = done ? 0 : state.pausedLeft === null
-            ? Math.max(0, state.deadline - $.NSProcessInfo.processInfo.systemUptime)
-            : state.pausedLeft
-        const left = Math.min(state.total, Math.ceil(remaining))
         const paused = state.pausedLeft !== null
+        const now = done || paused ? null : $.NSProcessInfo.processInfo.systemUptime
+        const remaining = done ? 0 : paused ? state.pausedLeft : Math.max(0, state.deadline - now)
+        const left = Math.min(state.total, Math.ceil(remaining))
         const title = done ? 'Done' : (paused ? 'Paused ' : '') + clock(left)
         if (lastTitle !== title) {
             item.button.attributedTitle = coloredTitle(title)
             lastTitle = title
         }
-        const times = `${done ? 'Done' : paused ? 'Paused' : 'Running'} · ${clock(left)} left / ${clock(state.total - left)} elapsed`
+        const active = state.elapsed + (now === null ? 0 : Math.min(now, state.deadline) - state.segmentStart)
+        const times = `${done ? 'Done' : paused ? 'Paused' : 'Running'} · ${clock(left)} left / ${clock(Math.floor(Math.max(0, active)))} elapsed`
         if (ObjC.unwrap(timing.title) !== times) timing.title = times
         drawIcon(state.total ? Math.floor(steps * (1 - Math.min(1, remaining / state.total))) : steps)
     }
@@ -637,10 +637,11 @@ class MenuStatus:
         except BrokenPipeError:
             self.active = False
 
-    def publish(self, name, deadline, preview, total, paused_left, *, original):
+    def publish(self, name, deadline, preview, total, paused_left, *, original, elapsed, segment_start):
         if self.active:
             update = json.dumps(dict(name=name, deadline=deadline, preview=preview, total=total,
-                                     pausedLeft=paused_left, original=original)).encode('ascii') + b'\n'
+                                     pausedLeft=paused_left, original=original, elapsed=elapsed,
+                                     segmentStart=segment_start)).encode('ascii') + b'\n'
             if self.ready:
                 self.send(update)
             else:
@@ -818,6 +819,7 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
     total = seconds
     paused_left = None
     elapsed = 0.0
+    display_offset = 0.0
     completed = ended = None
     status = next_reminder = previous_left = None
     actions = []
@@ -845,7 +847,8 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
     def publish():
         if menu:
             menu.publish(name, None if completed is not None else deadline, preview,
-                         total, paused_left, original=seconds)
+                         total, paused_left, original=seconds, elapsed=elapsed - display_offset,
+                         segment_start=segment_start)
 
     def emit(event):
         if not hooks:
@@ -878,9 +881,6 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
                     print('\r\033[K', end='')
                 previous_left = None
                 publish()
-                if logging and not (menu and menu.visible):
-                    log_session(name, started, ended, seconds, elapsed, status)
-                    logging = False
                 emit('completed')
                 notify(f'{label()} complete.')
                 if interactive and (reminders or (menu and menu.visible)):
@@ -920,6 +920,7 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
                         elapsed += now - segment_start
                         segment_start = now
                     if action == 'restart':
+                        display_offset = elapsed
                         total = seconds
                         deadline = now + total
                     else:

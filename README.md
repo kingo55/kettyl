@@ -37,7 +37,7 @@ macOS menu controls:
 | --- | --- |
 | **Session name** (trailing pencil) | Select the name to edit it and choose a color swatch without interrupting the timer. Save an empty name to clear it. The color dot appears next to the menu bar kettle and the session name, and applies only to this timer. |
 | **Pause Timer / Resume Timer** | Freeze the countdown, then continue with the same time left. |
-| **Add 5 Minutes / Add 10 Minutes** | Add time without resetting elapsed time or unpausing. From **Done**, start a countdown for that long. |
+| **Add 5 Minutes / Add 10 Minutes** | Add time without resetting elapsed time or unpausing. From **Done**, start a new countdown within the same session. |
 | **Restart Timer…** | Confirm a restart at the original duration. The elapsed display resets, but previously spent active time stays in history. |
 | **End Session / Dismiss** | Record a running or paused session as cancelled, or close a completed one. |
 
@@ -71,6 +71,8 @@ log_sessions = yes
 `interval` is seconds between reminders; `reminders = 0` keeps only the completion alert. With sound on, the final five seconds each get a Pop on macOS or a short sound-theme cue on Linux. Linux uses `paplay` or `pw-play` for countdown, completion, and reminder sounds, even when output is captured; without a player or sound file it falls back to the bell in an interactive terminal. `sound = no` mutes the cues and alerts.
 
 History is local: `~/.local/state/kettyl/sessions.jsonl` (or `$XDG_STATE_HOME/kettyl/sessions.jsonl`). Each line records the final label, UTC start/end times, original planned seconds, accumulated active seconds and completed/cancelled status. Pauses don’t create separate entries or count as active time; neither does waiting at **Done**. Extensions and restarts share one entry, so active time can exceed planned time. End the current timer and start a new one when switching tasks so the time stays under the right label. Terminal output escapes control characters in labels without changing the saved label. Set `log_sessions = no` to stop writing new entries.
+
+Kettyl writes the history entry when the session closes, so time added from **Done** is included in the same entry.
 
 ### Webhooks
 

@@ -154,7 +154,7 @@ class LinuxMenuTests(unittest.TestCase):
         self.assertIn('<circle cx="16" cy="16" r="14"/>', full)
         self.assertNotIn('M16 2A', full)
 
-    def exercise_session(self, events, *, terminal=False):
+    def exercise_session(self, events, *, terminal=False, seconds=3, reminders=0, completions=1):
         with ExitStack() as stack:
             read_fd, write_fd = os.pipe()
             reader = stack.enter_context(os.fdopen(read_fd, 'rb', buffering=0))
@@ -162,6 +162,7 @@ class LinuxMenuTests(unittest.TestCase):
             snapshots = io.BytesIO()
             menu = kettyl.MenuStatus(Mock(stdin=snapshots, stdout=reader), awaiting_ready=True)
             clock = stack.enter_context(patch.object(kettyl.time, 'monotonic', return_value=0))
+            stack.enter_context(patch.object(kettyl.time, 'time', side_effect=lambda: clock.return_value))
             stack.enter_context(patch.object(kettyl.time, 'sleep',
                                             side_effect=lambda delay: setattr(
                                                 clock, 'return_value', clock.return_value + delay)))
@@ -171,7 +172,9 @@ class LinuxMenuTests(unittest.TestCase):
             stack.enter_context(patch.object(stdout, 'isatty', return_value=terminal))
             stderr = stack.enter_context(redirect_stderr(io.StringIO()))
             notify = stack.enter_context(patch.object(kettyl, 'desktop_notify'))
-            log = stack.enter_context(patch.object(kettyl, 'log_session'))
+            root = Path(stack.enter_context(TemporaryDirectory()))
+            stack.enter_context(patch.dict(os.environ, XDG_STATE_HOME=str(root)))
+            history = root / 'kettyl/sessions.jsonl'
             events = iter(events)
             event = next(events, None)
 
@@ -195,27 +198,64 @@ class LinuxMenuTests(unittest.TestCase):
                 return [], [], []
 
             stack.enter_context(patch.object(kettyl.select, 'select', side_effect=wait))
-            kettyl.run_session('Tea', 0, 3, 'Tea', False, 0, 1, True, menu)
+            kettyl.run_session('Tea', 0, seconds, 'Tea', False, reminders, 5, True, menu)
             self.assertIsNone(event)
-            notify.assert_called_once_with('Tea complete.', False)
-            self.assertIn('Tea complete.', stdout.getvalue().splitlines()[-1])
-            log.assert_called_once()
+            self.assertEqual(sum(call.args == ('Tea complete.', False) for call in notify.call_args_list),
+                             completions)
+            record, = map(json.loads, history.read_text().splitlines())
             states = [json.loads(line) for line in snapshots.getvalue().splitlines()]
-            return clock.return_value, states, stdout.getvalue(), stderr.getvalue()
+            return clock.return_value, states, stdout.getvalue(), stderr.getvalue(), record
 
     def test_ready_helper_can_pause_resume_extend_and_dismiss(self):
-        elapsed, states, _, stderr = self.exercise_session(
+        elapsed, states, _, stderr, record = self.exercise_session(
             [(0.5, 'ready'), (1, 'toggle'), (2, 'toggle'), (3, 'extend5'), (305, 'end')])
         self.assertEqual(elapsed, 305)
         self.assertEqual(stderr, '')
         self.assertEqual([(s['name'], s['deadline'], s['pausedLeft']) for s in states],
                          [('Tea', 3, None), ('Tea', 3, 2), ('Tea', 4, None),
                           ('Tea', 304, None), ('Tea', None, None)])
+        self.assertEqual(record['elapsed_seconds'], 303)
+        self.assertEqual([s['elapsed'] for s in states], [0, 1, 1, 1, 303])
+
+    def test_extend_after_done_with_late_menu_readiness_logs_one_session(self):
+        _, states, _, _, record = self.exercise_session(
+            [(1501, 'ready'), (1510, 'extend5'), (1812, 'end')],
+            seconds=1500, reminders=1, completions=2)
+        self.assertEqual([(s['deadline'], s['elapsed']) for s in states],
+                         [(None, 1500), (1810, 1500), (None, 1800)])
+        self.assertEqual(states[1]['segmentStart'], 1510)
+        self.assertEqual((record['status'], record['planned_seconds'], record['elapsed_seconds']),
+                         ('completed', 1500, 1800))
+        start, end = (datetime.fromisoformat(record[key]) for key in ('started_at', 'ended_at'))
+        self.assertEqual(end - start, timedelta(seconds=1810))
+
+    def test_repeated_extensions_count_only_active_time_when_cancelled(self):
+        _, states, _, _, record = self.exercise_session(
+            [(1, 'ready'), (5, 'extend5'), (310, 'extend10'), (316, 'end')], completions=2)
+        self.assertEqual([(s['deadline'], s['elapsed']) for s in states],
+                         [(3, 0), (None, 3), (305, 3), (None, 303), (910, 303)])
+        self.assertEqual((record['status'], record['elapsed_seconds']), ('cancelled', 309))
+
+    def test_restart_resets_display_but_not_history_or_later_extensions(self):
+        _, states, _, _, record = self.exercise_session(
+            [(0.5, 'ready'), (2, 'restart'), (6, 'extend5'), (307, None)], completions=2)
+        self.assertEqual([(s['deadline'], s['elapsed']) for s in states],
+                         [(3, 0), (5, 0), (None, 3), (306, 3), (None, 303)])
+        self.assertEqual((record['status'], record['elapsed_seconds']), ('completed', 305))
+
+    def test_extension_at_deadline_banks_the_first_countdown_before_extending(self):
+        for at, done_first in ((2.75, False), (3, True), (3.25, True)):
+            with self.subTest(at=at):
+                _, states, _, _, record = self.exercise_session(
+                    [(0.5, 'ready'), (at, 'extend5'), (304, 'end')], completions=1 + done_first)
+                self.assertEqual(states[-2]['deadline'], max(3, at) + 300)
+                self.assertEqual(states[-2]['elapsed'], 3 if done_first else 0)
+                self.assertEqual(record['elapsed_seconds'], 303)
 
     def test_only_visible_menu_holds_completion_and_host_loss_ends_hold(self):
         for events, elapsed, published in (([], 3, 0), ([(0.5, 'ready'), (4, None)], 4, 2)):
             with self.subTest(events=events):
-                end, states, _, stderr = self.exercise_session(events)
+                end, states, _, stderr, _ = self.exercise_session(events)
                 self.assertEqual(end, elapsed)
                 self.assertEqual(len(states), published)
                 self.assertEqual(stderr, '')
@@ -226,7 +266,7 @@ class LinuxMenuTests(unittest.TestCase):
                              ('no-host', 'no StatusNotifier tray host'), ('headless', None)):
             with self.subTest(reason=reason):
                 event = None if reason is None else {'action': 'unavailable', 'reason': reason}
-                end, states, stdout, stderr = self.exercise_session([(0.5, event)], terminal=True)
+                end, states, stdout, stderr, _ = self.exercise_session([(0.5, event)], terminal=True)
                 self.assertEqual((end, states), (3, []))
                 if fact:
                     warning, = stderr.splitlines()
