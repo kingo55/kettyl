@@ -834,7 +834,7 @@ class Webhooks:
 
 
 def run_session(name, started, seconds, preview, sound, reminders, interval, logging, menu, *, hooks=None,
-                color=COLORS[0]):
+                color=COLORS[0], session=None):
     segment_start = time.monotonic()
     deadline = segment_start + seconds
     total = seconds
@@ -872,7 +872,7 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
                          segment_start=segment_start)
 
     def emit(event):
-        if not hooks:
+        if not (hooks or session):
             return
         now = time.monotonic()
         # A cancelled session has already banked its final active segment.
@@ -882,9 +882,13 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
         active = elapsed + (min(now, deadline) - segment_start if running else 0)
         left = 0 if completed is not None else max(0, deadline - now) if paused_left is None else paused_left
         iso = lambda stamp: datetime.fromtimestamp(stamp, timezone.utc).isoformat()
-        hooks.emit(event, dict(state=state, name=name, color=color, planned_seconds=seconds,
-                               elapsed_seconds=round(active, 3), remaining_seconds=round(left, 3),
-                               started_at=iso(started), ends_at=iso(time.time() + left) if running else None))
+        payload = dict(state=state, name=name, color=color, planned_seconds=seconds,
+                       elapsed_seconds=round(active, 3), remaining_seconds=round(left, 3),
+                       started_at=iso(started), ends_at=iso(time.time() + left) if running else None)
+        if session:
+            session.write(payload)
+        if hooks:
+            hooks.emit(event, payload)
 
     try:
         publish()
@@ -1039,12 +1043,135 @@ def terminate(signum, _frame):
     raise Terminated(signum)
 
 
+def state_dir():
+    return Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state') / 'kettyl'
+
+
+class SessionFile:
+    # Live state of this timer for `kettyl status` and `kettyl stop`; removed when the timer exits.
+    def __init__(self):
+        self.path = state_dir() / 'running' / f'{os.getpid()}.json'
+        self.failed = False
+
+    def write(self, payload):
+        if self.failed:
+            return
+        scratch = self.path.with_suffix('.tmp')
+        try:
+            for folder in (self.path.parent.parent, self.path.parent):
+                folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with open(scratch, 'w', opener=lambda p, f: os.open(p, f, 0o600)) as f:
+                json.dump(dict(payload, id=os.getpid(), updated_at=time.time()), f)
+            os.replace(scratch, self.path)  # Readers never see a partial record.
+        except OSError as error:
+            self.failed = True
+            print(f'kettyl: status and stop unavailable for this timer: {terminal_text(str(error))}',
+                  file=sys.stderr)
+
+    def remove(self):
+        try:
+            self.path.unlink()
+        except OSError:
+            pass
+
+
+def running_sessions(selector=None):
+    now = time.time()
+    sessions = []
+    for path in (state_dir() / 'running').glob('*.json'):
+        try:
+            record = json.loads(path.read_text())
+            pid = record['id']
+            # A killed timer leaves its file behind, and its pid may since belong to another program.
+            command = subprocess.run(['ps', '-p', str(pid), '-o', 'command='], stdin=subprocess.DEVNULL,
+                                     capture_output=True, text=True).stdout
+            if 'kettyl' not in command:
+                path.unlink()
+                continue
+            if record['state'] == 'running':
+                gone = min(max(0, now - record['updated_at']), record['remaining_seconds'])
+                record['remaining_seconds'] = round(record['remaining_seconds'] - gone, 3)
+                record['elapsed_seconds'] = round(record['elapsed_seconds'] + gone, 3)
+            del record['updated_at']
+            name = record['name'] or ''
+        except (OSError, ValueError, KeyError, TypeError):
+            continue  # Exited meanwhile, or not a session file.
+        if selector is None or selector == str(pid) or name.startswith(selector):
+            sessions.append(record)
+    return sorted(sessions, key=lambda record: record['started_at'])
+
+
+def describe_session(record):
+    left = math.ceil(record['remaining_seconds'])
+    detail = record['state']
+    if detail in ('running', 'paused'):
+        detail += f'  {left // 60:02}:{left % 60:02} left'
+    if detail.startswith('running'):
+        detail += f', finishes at {datetime.fromtimestamp(time.time() + record["remaining_seconds"]):%X}'
+    return f'{record["id"]}  {detail}  {terminal_text(record["name"] or "Focus session")}'
+
+
+def manage(command, argv):
+    cli = argparse.ArgumentParser(prog=f'kettyl {command}', description={
+        'status': 'List running timers; exits 1 when there are none',
+        'stop': 'End a running timer; it is recorded like Ctrl-C'}[command])
+    cli.add_argument('timer', nargs='?', help='timer id, or the start of its session label')
+    if command == 'status':
+        cli.add_argument('--json', action='store_true', help='print one JSON object per timer')
+    args = cli.parse_args(argv)
+    sessions = running_sessions(args.timer)
+    if command == 'status':
+        for record in sessions:
+            print(json.dumps(record) if args.json else describe_session(record))
+        if not sessions and not args.json:
+            print('No timers running.' if args.timer is None else 'No matching timer running.')
+        return 0 if sessions else 1
+    if not sessions:
+        raise ValueError('no timer running' if args.timer is None else 'no matching timer running')
+    if len(sessions) > 1:
+        raise ValueError('several timers match; pass an id: ' + ', '.join(
+            f'{record["id"]} ({record["name"] or "Focus session"})' for record in sessions))
+    record, = sessions
+    path = state_dir() / 'running' / f'{record["id"]}.json'
+    os.kill(record['id'], signal.SIGTERM)
+    # The timer removes its file last, after writing history and sending webhooks.
+    give_up = time.monotonic() + 15
+    while path.exists():
+        if time.monotonic() > give_up:
+            raise ValueError(f'timer {record["id"]} did not stop')
+        time.sleep(0.05)
+    print(f'Stopped timer {record["id"]}: {terminal_text(record["name"] or "Focus session")}')
+
+
+def detach(seconds, name, no_menu):
+    root = state_dir()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    log = root / 'detached.log'
+    command = [sys.executable, str(Path(__file__).resolve()), *(['--no-menu'] if no_menu else []),
+               '--', str(seconds), *([name] if name else [])]
+    # Its own session: the timer outlives this terminal, SSH connection or agent tool call.
+    with open(log, 'ab', opener=lambda p, f: os.open(p, f, 0o600)) as output:
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=output,
+                                   start_new_session=True)
+    session = root / 'running' / f'{process.pid}.json'
+    give_up = time.monotonic() + 10
+    while not session.exists() and process.poll() is None and time.monotonic() < give_up:
+        time.sleep(0.02)
+    if process.poll():
+        raise ValueError(f'detached timer failed to start; see {log}')
+    return process.pid
+
+
 def main():
+    if sys.argv[1:2] in (['status'], ['stop']):
+        return manage(sys.argv[1], sys.argv[2:])
+
     class Parser(argparse.ArgumentParser):
         def error(self, message):
             super().error(terminal_text(message))
 
-    cli = Parser(description='Foreground focus timer', epilog=f'Configuration: {CONFIG}')
+    cli = Parser(description='Focus timer', epilog='Other commands: kettyl status [timer] [--json], '
+                 f'kettyl stop [timer]. Configuration: {CONFIG}')
     def duration(value):
         units = {'s': 1, 'm': 60, 'h': 3600}
         suffix = value[-1:].lower()
@@ -1057,9 +1184,9 @@ def main():
                      help='override configured duration, e.g. 90, 30s, 5m, or 1h')
     cli.add_argument('name', nargs='?', help='session label, e.g. "Review PR"')
     cli.add_argument('--no-menu', action='store_true', help='disable the menu bar or panel timer')
+    cli.add_argument('--detach', action='store_true',
+                     help='run in the background and return; manage it with kettyl status and kettyl stop')
     args = cli.parse_args()
-    signal.signal(signal.SIGTERM, terminate)
-    signal.signal(signal.SIGHUP, terminate)
     default, sound, reminders, interval, logging, hooks = settings()
     seconds = default if args.seconds is None else args.seconds
     started = time.time()
@@ -1068,20 +1195,28 @@ def main():
         preview = finish_preview(name or 'Focus session', started + seconds)
     except (ValueError, OverflowError, OSError):
         cli.error('duration exceeds the supported finish date')
+    if args.detach:
+        pid = detach(seconds, name, args.no_menu)
+        print(f'Started timer {pid}: {terminal_text(preview)} ({seconds}s)', flush=True)
+        return
+    signal.signal(signal.SIGTERM, terminate)
+    signal.signal(signal.SIGHUP, terminate)
     print(f'{terminal_text(preview)} ({seconds}s)', flush=True)
     webhooks = Webhooks(hooks) if hooks else None
     color = random.choice(COLORS)
+    session = SessionFile()
     try:
         with menu_status(not args.no_menu, color) as menu:
             run_session(name, started, seconds, preview, sound, reminders, interval, logging, menu,
-                        hooks=webhooks, color=color)
+                        hooks=webhooks, color=color, session=session)
     finally:
         if webhooks:
             webhooks.close()
+        session.remove()
 
 
 def log_session(name, started, ended, seconds, elapsed, status):
-    root = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state') / 'kettyl'
+    root = state_dir()
     record = dict(name=name, status=status, planned_seconds=seconds, elapsed_seconds=round(elapsed, 3),
                   started_at=datetime.fromtimestamp(started, timezone.utc).isoformat(),
                   ended_at=datetime.fromtimestamp(ended, timezone.utc).isoformat())
@@ -1099,7 +1234,7 @@ if __name__ == '__main__':
         linux_menu_helper(sys.argv[2])
         sys.exit()
     try:
-        main()
+        sys.exit(main())
     except KeyboardInterrupt as error:
         try:
             print('\nCancelled.', file=sys.stderr)

@@ -6,6 +6,7 @@ import signal
 import subprocess
 import sys
 import socket
+import time
 import unittest
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta
@@ -411,13 +412,67 @@ class TerminationTests(unittest.TestCase):
                 with subprocess.Popen([sys.executable, kettyl.__file__, '60', 'Killed', '--no-menu'], env=env,
                                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                       stderr=subprocess.DEVNULL) as process:
-                    process.stdout.readline()  # Printed once the handlers are installed.
+                    started = Path(tmp) / f'kettyl/running/{process.pid}.json'
+                    while not started.exists():  # Written once the session is under way.
+                        self.assertIsNone(process.poll())
+                        time.sleep(0.01)
                     process.send_signal(signum)
                     self.assertEqual(process.wait(10), 128 + signum)
                 record = json.loads((Path(tmp) / 'kettyl/sessions.jsonl').read_text())
                 self.assertEqual((record['name'], record['status'], record['planned_seconds']),
                                  ('Killed', 'cancelled', 60))
                 self.assertLess(record['elapsed_seconds'], 10)
+
+
+class DetachTests(unittest.TestCase):
+    def test_detached_timers_are_listed_and_stopped(self):
+        with TemporaryDirectory() as tmp:
+            def run(*args):
+                env = dict(os.environ, XDG_STATE_HOME=tmp, XDG_CONFIG_HOME=tmp)
+                return subprocess.run([sys.executable, kettyl.__file__, *args], env=env, timeout=30,
+                                      stdin=subprocess.DEVNULL, capture_output=True, text=True)
+
+            def status():
+                return [json.loads(line) for line in run('status', '--json').stdout.splitlines()]
+
+            pids = []
+            try:
+                self.assertEqual(run('status').returncode, 1)
+                for name in ('#7 Review', 'Other'):
+                    started = run('--detach', '--no-menu', '60', name)
+                    self.assertEqual(started.returncode, 0, started.stderr)
+                    pids.append(int(re.match(rf'Started timer (\d+): {name} — finishes at ', started.stdout)[1]))
+                first, second = status()
+                self.assertEqual([(r['id'], r['name'], r['state'], r['planned_seconds']) for r in (first, second)],
+                                 [(pids[0], '#7 Review', 'running', 60), (pids[1], 'Other', 'running', 60)])
+                self.assertTrue(0 < first['remaining_seconds'] <= 60)
+                self.assertIn(f'{pids[0]}  running  ', run('status', '#7').stdout)
+
+                ambiguous = run('stop')
+                self.assertEqual(ambiguous.returncode, 1)
+                self.assertIn(f'{pids[0]} (#7 Review), {pids[1]} (Other)', ambiguous.stderr)
+                self.assertEqual(run('stop', '#7').returncode, 0)
+                self.assertEqual([r['id'] for r in status()], [pids[1]])
+                self.assertEqual(run('stop', str(pids[1])).returncode, 0)
+                self.assertEqual(run('status').returncode, 1)
+                self.assertEqual(run('stop').returncode, 1)
+                history = [json.loads(line) for line in (Path(tmp) / 'kettyl/sessions.jsonl').read_text().splitlines()]
+                self.assertEqual([(r['name'], r['status']) for r in history],
+                                 [('#7 Review', 'cancelled'), ('Other', 'cancelled')])
+
+                # A killed timer's leftover file is neither listed nor kept.
+                dead = subprocess.Popen([sys.executable, '-c', ''])
+                dead.wait()
+                stale = Path(tmp) / f'kettyl/running/{dead.pid}.json'
+                stale.write_text(json.dumps(dict(first, id=dead.pid, updated_at=0)))
+                self.assertEqual(run('status').returncode, 1)
+                self.assertFalse(stale.exists())
+            finally:
+                for pid in pids:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
 
 
 class TerminalLabelTests(unittest.TestCase):
