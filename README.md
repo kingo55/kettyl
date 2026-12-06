@@ -29,6 +29,8 @@ For banners, run kettyl in your logged-in graphical session and install `notify-
 
 **Optional panel kettle:** install GTK 3, PyGObject for the system Python, and either the `AyatanaAppIndicator3` or `AppIndicator3` typelib. On Arch, the packages are `python-gobject`, `gtk3`, and `libayatana-appindicator` (or `libappindicator`). Use Plasma’s System Tray or enable an AppIndicator-compatible GNOME Shell extension. The kettle and its progress ring are drawn in the session’s timer color; click it for remaining time, Pause/Resume, Add 5 Minutes, and End Session. If the panel menu is unavailable on your desktop, kettyl prints a one-line hint and continues in the terminal. Use `--no-menu` to skip the indicator and hint.
 
+Timers started over SSH or by an agent have no display of their own. kettyl then looks up the desktop session’s display from the systemd user manager (`systemctl --user show-environment`) and shows the kettle on that desktop; no extra variables or flags are needed. Without a running desktop session it stays in the terminal.
+
 ## Running and finishing
 
 macOS menu controls:

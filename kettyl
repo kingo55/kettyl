@@ -448,9 +448,21 @@ def linux_tray_svg(step, color=COLORS[0]):
             + KETTLE_ART.replace('currentColor', fill) + '\n</svg>\n')
 
 
+def session_display():
+    # SSH and agent shells have no display of their own; desktop sessions publish theirs
+    # to the systemd user manager, which is reachable through XDG_RUNTIME_DIR.
+    try:
+        listing = subprocess.run(['systemctl', '--user', 'show-environment'], stdin=subprocess.DEVNULL,
+                                 capture_output=True, text=True, timeout=5, check=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    pairs = (line.partition('=')[::2] for line in listing.splitlines())
+    return {key: value for key, value in pairs if key in ('DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY')}
+
+
 def warn_panel(reason, *, clear=False):
-    # If the helper couldn't check for a display, use the usual display environment.
-    if reason == 'headless' or (reason in ('pygobject', 'gtk', 'startup') and
+    # A helper that never started couldn't look for a display; use the usual display environment.
+    if reason == 'headless' or (reason == 'startup' and
                                 not (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY'))):
         return False
     missing = {'pygobject': 'PyGObject', 'gtk': 'GTK 3 typelib',
@@ -472,6 +484,11 @@ def linux_menu_helper(color):
     def send(action, **data):
         print(json.dumps(dict(action=action, **data)), flush=True)
 
+    if not (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY')):
+        os.environ.update(session_display())
+        if not (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY')):
+            send('unavailable', reason='headless')
+            return
     try:
         import gi
     except ImportError:

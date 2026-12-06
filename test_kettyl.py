@@ -139,6 +139,19 @@ class LinuxMenuTests(unittest.TestCase):
             self.assertTrue(warning.startswith('kettyl: '))
             self.assertIn('tray helper', warning)
 
+    def test_session_display_reads_only_display_variables(self):
+        listing = 'HOME=/home/me\nDISPLAY=:1\nWAYLAND_DISPLAY=wayland-1\nXAUTHORITY=/run/user/1/x=auth\nLANG=C\n'
+        with patch.object(kettyl.subprocess, 'run') as run:
+            run.return_value.stdout = listing
+            self.assertEqual(kettyl.session_display(), {'DISPLAY': ':1', 'WAYLAND_DISPLAY': 'wayland-1',
+                                                        'XAUTHORITY': '/run/user/1/x=auth'})
+            run.return_value.stdout = 'HOME=/home/me\n'
+            self.assertEqual(kettyl.session_display(), {})
+            for error in (FileNotFoundError, kettyl.subprocess.CalledProcessError(1, 'systemctl'),
+                          kettyl.subprocess.TimeoutExpired('systemctl', 5)):
+                run.side_effect = error
+                self.assertEqual(kettyl.session_display(), {})
+
     def test_progress_ring_steps_and_geometry(self):
         for remaining, total, step in ((33, 32, 0), (32, 32, 0), (31.5, 32, 0), (31, 32, 1),
                                        (16, 32, 16), (0.5, 32, 31), (0, 32, 32),
