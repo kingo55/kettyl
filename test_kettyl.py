@@ -127,10 +127,10 @@ class LinuxMenuTests(unittest.TestCase):
                     self.assertIsNone(menu)
             start.assert_not_called()
             self.assertEqual(stderr.getvalue(), '')
-            with kettyl.menu_status(True) as menu:
+            with kettyl.menu_status(True, 'teal') as menu:
                 self.assertFalse(menu.visible)
             self.assertEqual(start.call_args.args[0][1:],
-                             [str(Path(kettyl.__file__).resolve()), '--linux-menu-helper'])
+                             [str(Path(kettyl.__file__).resolve()), '--linux-menu-helper', 'teal'])
             start.return_value.terminate.assert_called_once_with()
             start.side_effect = FileNotFoundError
             with kettyl.menu_status(True) as menu:
@@ -153,6 +153,9 @@ class LinuxMenuTests(unittest.TestCase):
         full = kettyl.linux_tray_svg(32)
         self.assertIn('<circle cx="16" cy="16" r="14"/>', full)
         self.assertNotIn('M16 2A', full)
+        fills = {color: kettyl.linux_tray_svg(8, color).count(fill)
+                 for color, fill in kettyl.LINUX_COLORS.items()}
+        self.assertEqual(fills, dict.fromkeys(kettyl.COLORS, 3))
 
     def exercise_session(self, events, *, terminal=False, seconds=3, reminders=0, completions=1):
         with ExitStack() as stack:

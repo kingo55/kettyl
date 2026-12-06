@@ -424,13 +424,16 @@ function run(args) {
 
 
 LINUX_RING_STEPS = 32
+# Tray icon fills for COLORS, close to the macOS system colors used by the menu bar dot.
+LINUX_COLORS = dict(zip(COLORS, ('#0a84ff', '#30d158', '#ff9f0a', '#bf5af2', '#ff375f', '#40c8e0')))
 
 
 def linux_ring_step(remaining, total):
     return int(LINUX_RING_STEPS * (1 - min(1, max(0, remaining / total)))) if total else LINUX_RING_STEPS
 
 
-def linux_tray_svg(step):
+def linux_tray_svg(step, color=COLORS[0]):
+    fill = LINUX_COLORS[color]
     ring = 'cx="16" cy="16" r="14"'
     arc = ''
     if step == LINUX_RING_STEPS:
@@ -440,9 +443,9 @@ def linux_tray_svg(step):
         x, y = 16 + 14 * math.sin(angle), 16 - 14 * math.cos(angle)
         arc = f'<path d="M16 2A14 14 0 {int(step > LINUX_RING_STEPS / 2)} 1 {x:.2f} {y:.2f}"/>'
     return ('<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">\n'
-            '<g fill="none" stroke="#ed8b26" stroke-width="2.5" stroke-linecap="round">'
+            f'<g fill="none" stroke="{fill}" stroke-width="2.5" stroke-linecap="round">'
             f'<circle {ring} stroke-width="0.75"/>{arc}</g>\n'
-            + KETTLE_ART.replace('currentColor', '#ed8b26') + '\n</svg>\n')
+            + KETTLE_ART.replace('currentColor', fill) + '\n</svg>\n')
 
 
 def warn_panel(reason, *, clear=False):
@@ -465,7 +468,7 @@ def warn_panel(reason, *, clear=False):
     return True
 
 
-def linux_menu_helper():
+def linux_menu_helper(color):
     def send(action, **data):
         print(json.dumps(dict(action=action, **data)), flush=True)
 
@@ -526,7 +529,7 @@ def linux_menu_helper():
         root = Path(tmp)
         last_step = frame = 0
         icon = root / 'kettyl-0.svg'
-        icon.write_text(linux_tray_svg(last_step))
+        icon.write_text(linux_tray_svg(last_step, color))
         indicator = Indicator.Indicator.new(f'kettyl-{os.getpid()}', str(icon),
                                             Indicator.IndicatorCategory.APPLICATION_STATUS)
         indicator.set_title('kettyl')
@@ -570,7 +573,7 @@ def linux_menu_helper():
                     # The tray host may cache the icon by path.
                     frame += 1
                     updated = root / f'kettyl-{frame}.svg'
-                    updated.write_text(linux_tray_svg(step))
+                    updated.write_text(linux_tray_svg(step, color))
                     indicator.set_icon_full(str(updated), 'kettyl')
                     icon.unlink()
                     icon, last_step = updated, step
@@ -684,7 +687,7 @@ def menu_status(enabled, color=COLORS[0]):
     elif linux:
         # Distro PyGObject is typically installed for the system Python, not a venv.
         python = '/usr/bin/python3' if Path('/usr/bin/python3').is_file() else sys.executable
-        command = [python, str(Path(__file__).resolve()), '--linux-menu-helper']
+        command = [python, str(Path(__file__).resolve()), '--linux-menu-helper', color]
         stderr = subprocess.DEVNULL
     else:
         yield None
@@ -1057,8 +1060,9 @@ def log_session(name, started, ended, seconds, elapsed, status):
 
 
 if __name__ == '__main__':
-    if sys.platform.startswith('linux') and sys.argv[1:] == ['--linux-menu-helper']:
-        linux_menu_helper()
+    if sys.platform.startswith('linux') and len(sys.argv) == 3 and sys.argv[1] == '--linux-menu-helper' \
+            and sys.argv[2] in COLORS:
+        linux_menu_helper(sys.argv[2])
         sys.exit()
     try:
         main()
