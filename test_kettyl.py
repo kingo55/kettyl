@@ -2,7 +2,9 @@ import io
 import json
 import os
 import re
+import signal
 import subprocess
+import sys
 import socket
 import unittest
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
@@ -399,6 +401,23 @@ class PauseTests(unittest.TestCase):
                 self.assertEqual(record['status'], 'completed' if resume else 'cancelled')
                 self.assertEqual(record['planned_seconds'], 10)
                 self.assertEqual(record['elapsed_seconds'], 10 + extension if resume else 6.5)
+
+
+class TerminationTests(unittest.TestCase):
+    def test_sigterm_and_sighup_log_a_cancelled_session(self):
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signum=signum), TemporaryDirectory() as tmp:
+                env = dict(os.environ, XDG_STATE_HOME=tmp, XDG_CONFIG_HOME=tmp)
+                with subprocess.Popen([sys.executable, kettyl.__file__, '60', 'Killed', '--no-menu'], env=env,
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                      stderr=subprocess.DEVNULL) as process:
+                    process.stdout.readline()  # Printed once the handlers are installed.
+                    process.send_signal(signum)
+                    self.assertEqual(process.wait(10), 128 + signum)
+                record = json.loads((Path(tmp) / 'kettyl/sessions.jsonl').read_text())
+                self.assertEqual((record['name'], record['status'], record['planned_seconds']),
+                                 ('Killed', 'cancelled', 60))
+                self.assertLess(record['elapsed_seconds'], 10)
 
 
 class TerminalLabelTests(unittest.TestCase):

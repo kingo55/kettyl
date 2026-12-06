@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1024,6 +1025,20 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
             emit('cancelled')
 
 
+class Terminated(KeyboardInterrupt):
+    # SIGTERM/SIGHUP end the session like Ctrl-C, so it is still logged and its webhooks sent.
+    def __init__(self, signum):
+        super().__init__(signum)
+        self.signum = signum
+
+
+def terminate(signum, _frame):
+    # Shutdown is already under way after the first signal.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    raise Terminated(signum)
+
+
 def main():
     class Parser(argparse.ArgumentParser):
         def error(self, message):
@@ -1043,6 +1058,8 @@ def main():
     cli.add_argument('name', nargs='?', help='session label, e.g. "Review PR"')
     cli.add_argument('--no-menu', action='store_true', help='disable the menu bar or panel timer')
     args = cli.parse_args()
+    signal.signal(signal.SIGTERM, terminate)
+    signal.signal(signal.SIGHUP, terminate)
     default, sound, reminders, interval, logging, hooks = settings()
     seconds = default if args.seconds is None else args.seconds
     started = time.time()
@@ -1083,8 +1100,11 @@ if __name__ == '__main__':
         sys.exit()
     try:
         main()
-    except KeyboardInterrupt:
-        print('\nCancelled.', file=sys.stderr)
-        sys.exit(130)
+    except KeyboardInterrupt as error:
+        try:
+            print('\nCancelled.', file=sys.stderr)
+        except OSError:
+            pass  # The terminal that hung up is gone.
+        sys.exit(128 + getattr(error, 'signum', signal.SIGINT))
     except (ValueError, OSError, configparser.Error, subprocess.CalledProcessError) as error:
         sys.exit(f'kettyl: {terminal_text(str(error))}')

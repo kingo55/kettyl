@@ -74,7 +74,7 @@ log_sessions = yes
 
 History is local: `~/.local/state/kettyl/sessions.jsonl` (or `$XDG_STATE_HOME/kettyl/sessions.jsonl`). Each line records the final label, UTC start/end times, original planned seconds, accumulated active seconds and completed/cancelled status. Pauses don’t create separate entries or count as active time; neither does waiting at **Done**. Extensions and restarts share one entry, so active time can exceed planned time. End the current timer and start a new one when switching tasks so the time stays under the right label. Terminal output escapes control characters in labels without changing the saved label. Set `log_sessions = no` to stop writing new entries.
 
-Kettyl writes the history entry when the session closes, so time added from **Done** is included in the same entry.
+Kettyl writes the history entry when the session closes, so time added from **Done** is included in the same entry. A completed session closes on its own after the last reminder; nobody has to press Enter. Stopping kettyl with `SIGTERM` or `SIGHUP` (for example, closing its terminal) is recorded like Ctrl-C: `cancelled` while running or paused, `completed` once the time was up. A `SIGKILL` leaves no entry.
 
 ### Webhooks
 
