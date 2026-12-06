@@ -56,12 +56,14 @@ Agents should start timers with `--detach`, so the timer doesn’t depend on the
 ```sh
 kettyl --detach 50m "#21 · Errand run"   # prints: Started timer 48213: #21 · Errand run — finishes at 16:35:06 (3000s)
 kettyl status                            # 48213  running  49:58 left, finishes at 16:35:06  #21 · Errand run
+kettyl pause                             # 48213  paused  49:40 left  #21 · Errand run
+kettyl resume                            # 48213  running  49:40 left, finishes at 16:40:12  #21 · Errand run
 kettyl stop                              # end it early; recorded as cancelled
 ```
 
-A detached timer behaves like a foreground one: menu bar or panel kettle, notifications, reminders, webhooks and history. It has no terminal, so pause and resume from the kettle’s menu; its messages and warnings go to `~/.local/state/kettyl/detached.log`. It exits by itself after the last reminder.
+A detached timer behaves like a foreground one: menu bar or panel kettle, notifications, reminders, webhooks and history. It has no terminal, so control it with `kettyl pause`, `kettyl resume` and `kettyl stop`, or from the kettle’s menu; its messages and warnings go to `~/.local/state/kettyl/detached.log`. It exits by itself after the last reminder. A paused timer waits until it is resumed or stopped.
 
-`kettyl status` lists every running timer, foreground ones included, and exits 1 when there are none. `kettyl status --json` prints one JSON object per timer, with an `id` and the same fields as a [webhook](#webhooks) request minus `event`. With several timers running, pass `status` or `stop` a timer id or the start of its label, such as `kettyl stop "#21"`. `kettyl stop` waits until the timer has written its history entry; stopping a timer that is already **Done** dismisses it and keeps it recorded as completed.
+`kettyl status` lists every running timer, foreground ones included, and exits 1 when there are none. `kettyl status --json` prints one JSON object per timer, with an `id` and the same fields as a [webhook](#webhooks) request minus `event`. With several timers running, pass `status`, `pause`, `resume` or `stop` a timer id or the start of its label, such as `kettyl stop "#21"`. `pause` and `resume` work on foreground timers too, and fail if the timer is already in that state or at **Done**. `kettyl stop` waits until the timer has written its history entry; stopping a timer that is already **Done** dismisses it and keeps it recorded as completed.
 
 - **Sales follow-up:** `kettyl 5m "Email the prospect"` — spend five minutes writing to the buyer about an open opportunity. End the email with a concrete next step, such as proposing a call on Tuesday.
 - **Client project:** Later, run `kettyl 30m "Brief agents on client launch"` to write the goal, constraints, and deliverable for each agent. Share the brief in chat.
@@ -106,7 +108,7 @@ events = started, paused, resumed, completed, cancelled
 | `restarted` | The timer is restarted at its original duration. |
 | `renamed` | The session name or timer color is edited. |
 | `completed` | The time is up. |
-| `cancelled` | The session ends early: **End Session**, Ctrl-C, or a paused timer with no way to resume it. |
+| `cancelled` | The session ends early: **End Session**, `kettyl stop`, Ctrl-C, `SIGTERM` or `SIGHUP`. |
 
 Each request is a JSON object, sent with `Content-Type: application/json` and `User-Agent: kettyl`:
 

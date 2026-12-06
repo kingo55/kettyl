@@ -834,7 +834,7 @@ class Webhooks:
 
 
 def run_session(name, started, seconds, preview, sound, reminders, interval, logging, menu, *, hooks=None,
-                color=COLORS[0], session=None):
+                color=COLORS[0], session=None, control=None):
     segment_start = time.monotonic()
     deadline = segment_start + seconds
     total = seconds
@@ -997,12 +997,10 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
             sources = [sys.stdin] if interactive else []
             if menu and menu.active:
                 sources.append(menu.process.stdout)
+            if control is not None:
+                sources.append(control)
             delay = None if wake_at is None else max(0, wake_at - time.monotonic())
             if not sources:
-                if paused_left is not None:
-                    # No controller remains to resume a noninteractive timer.
-                    ended, status = time.time(), 'cancelled'
-                    return
                 time.sleep(delay)
                 continue
             ready, _, _ = select.select(sources, [], [], delay)
@@ -1016,6 +1014,11 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
                     actions.append({'action': 'toggle'})
             if menu and menu.active and menu.process.stdout in ready:
                 actions.extend(menu.actions())
+            if control in ready:
+                # One byte per signal received; see signal_control.
+                for signum in os.read(control, 64):
+                    if signum in CONTROL_SIGNALS:
+                        actions.append({'action': CONTROL_SIGNALS[signum]})
     except KeyboardInterrupt:
         if completed is None:
             if paused_left is None:
@@ -1111,9 +1114,32 @@ def describe_session(record):
     return f'{record["id"]}  {detail}  {terminal_text(record["name"] or "Focus session")}'
 
 
+# `kettyl pause` and `kettyl resume` reach a running timer as these signals.
+CONTROL_SIGNALS = {signal.SIGUSR1: 'pause', signal.SIGUSR2: 'resume'}
+
+
+@contextmanager
+def signal_control():
+    # Signals arrive as bytes on a pipe, so they wake the session's select() like any other input.
+    reader, writer = os.pipe()
+    os.set_blocking(writer, False)
+    previous = signal.set_wakeup_fd(writer, warn_on_full_buffer=False)
+    handlers = {signum: signal.signal(signum, lambda *_: None) for signum in CONTROL_SIGNALS}
+    try:
+        yield reader
+    finally:
+        for signum, handler in handlers.items():
+            signal.signal(signum, handler)
+        signal.set_wakeup_fd(previous)
+        os.close(reader)
+        os.close(writer)
+
+
 def manage(command, argv):
     cli = argparse.ArgumentParser(prog=f'kettyl {command}', description={
         'status': 'List running timers; exits 1 when there are none',
+        'pause': 'Pause a running timer',
+        'resume': 'Resume a paused timer',
         'stop': 'End a running timer; it is recorded like Ctrl-C'}[command])
     cli.add_argument('timer', nargs='?', help='timer id, or the start of its session label')
     if command == 'status':
@@ -1132,15 +1158,29 @@ def manage(command, argv):
         raise ValueError('several timers match; pass an id: ' + ', '.join(
             f'{record["id"]} ({record["name"] or "Focus session"})' for record in sessions))
     record, = sessions
-    path = state_dir() / 'running' / f'{record["id"]}.json'
-    os.kill(record['id'], signal.SIGTERM)
-    # The timer removes its file last, after writing history and sending webhooks.
+    pid = record['id']
     give_up = time.monotonic() + 15
-    while path.exists():
-        if time.monotonic() > give_up:
-            raise ValueError(f'timer {record["id"]} did not stop')
+    if command == 'stop':
+        path = state_dir() / 'running' / f'{pid}.json'
+        os.kill(pid, signal.SIGTERM)
+        # The timer removes its file last, after writing history and sending webhooks.
+        while path.exists():
+            if time.monotonic() > give_up:
+                raise ValueError(f'timer {pid} did not stop')
+            time.sleep(0.05)
+        print(f'Stopped timer {pid}: {terminal_text(record["name"] or "Focus session")}')
+        return
+    wanted, signum = ('paused', signal.SIGUSR1) if command == 'pause' else ('running', signal.SIGUSR2)
+    if record['state'] == wanted or record['state'] == 'completed':
+        raise ValueError(f'timer {pid} is already {record["state"]}')
+    os.kill(pid, signum)
+    while record['state'] != wanted:
         time.sleep(0.05)
-    print(f'Stopped timer {record["id"]}: {terminal_text(record["name"] or "Focus session")}')
+        current = running_sessions(str(pid))
+        if not current or current[0]['state'] == 'completed' or time.monotonic() > give_up:
+            raise ValueError(f'timer {pid} did not {command}')
+        record, = current
+    print(describe_session(record))
 
 
 def detach(seconds, name, no_menu):
@@ -1163,7 +1203,7 @@ def detach(seconds, name, no_menu):
 
 
 def main():
-    if sys.argv[1:2] in (['status'], ['stop']):
+    if sys.argv[1:2] in (['status'], ['pause'], ['resume'], ['stop']):
         return manage(sys.argv[1], sys.argv[2:])
 
     class Parser(argparse.ArgumentParser):
@@ -1171,7 +1211,7 @@ def main():
             super().error(terminal_text(message))
 
     cli = Parser(description='Focus timer', epilog='Other commands: kettyl status [timer] [--json], '
-                 f'kettyl stop [timer]. Configuration: {CONFIG}')
+                 f'kettyl pause [timer], kettyl resume [timer], kettyl stop [timer]. Configuration: {CONFIG}')
     def duration(value):
         units = {'s': 1, 'm': 60, 'h': 3600}
         suffix = value[-1:].lower()
@@ -1185,7 +1225,7 @@ def main():
     cli.add_argument('name', nargs='?', help='session label, e.g. "Review PR"')
     cli.add_argument('--no-menu', action='store_true', help='disable the menu bar or panel timer')
     cli.add_argument('--detach', action='store_true',
-                     help='run in the background and return; manage it with kettyl status and kettyl stop')
+                     help='run in the background and return; manage it with the other commands')
     args = cli.parse_args()
     default, sound, reminders, interval, logging, hooks = settings()
     seconds = default if args.seconds is None else args.seconds
@@ -1206,9 +1246,9 @@ def main():
     color = random.choice(COLORS)
     session = SessionFile()
     try:
-        with menu_status(not args.no_menu, color) as menu:
+        with menu_status(not args.no_menu, color) as menu, signal_control() as control:
             run_session(name, started, seconds, preview, sound, reminders, interval, logging, menu,
-                        hooks=webhooks, color=color, session=session)
+                        hooks=webhooks, color=color, session=session, control=control)
     finally:
         if webhooks:
             webhooks.close()

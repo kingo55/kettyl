@@ -24,6 +24,14 @@ kettyl = module_from_spec(spec_from_loader(loader.name, loader))
 loader.exec_module(kettyl)
 
 
+def advance(clock):
+    # main() always waits in select(); let the wait move the fake clock instead.
+    def wait(_readers, _writers, _errors, delay):
+        clock.return_value += delay
+        return [], [], []
+    return wait
+
+
 class LinuxNotificationTests(unittest.TestCase):
     def test_foreground_notification_and_fallback(self):
         name = '--help <b>Tea & coffee</b> "茶" 👩‍💻\nSecond line'
@@ -52,9 +60,7 @@ class LinuxNotificationTests(unittest.TestCase):
                 stack.enter_context(patch.object(kettyl.sys, 'stdin', io.StringIO()))
                 play = stack.enter_context(patch.object(kettyl, 'play_linux_sound'))
                 clock = stack.enter_context(patch.object(kettyl.time, 'monotonic', return_value=0))
-                stack.enter_context(patch.object(kettyl.time, 'sleep',
-                                                side_effect=lambda delay: setattr(
-                                                    clock, 'return_value', clock.return_value + delay)))
+                stack.enter_context(patch.object(kettyl.select, 'select', side_effect=advance(clock)))
                 stdout = stack.enter_context(redirect_stdout(io.StringIO()))
                 stderr = stack.enter_context(redirect_stderr(io.StringIO()))
                 kettyl.main()
@@ -448,6 +454,17 @@ class DetachTests(unittest.TestCase):
                 self.assertTrue(0 < first['remaining_seconds'] <= 60)
                 self.assertIn(f'{pids[0]}  running  ', run('status', '#7').stdout)
 
+                paused = run('pause', '#7')
+                self.assertEqual(paused.returncode, 0, paused.stderr)
+                self.assertIn(f'{pids[0]}  paused  ', paused.stdout)
+                left = status()[0]['remaining_seconds']
+                self.assertEqual(run('pause', '#7').returncode, 1)
+                time.sleep(0.2)
+                self.assertEqual([(r['state'], r['remaining_seconds']) for r in status()][0], ('paused', left))
+                self.assertEqual(status()[1]['state'], 'running')
+                self.assertIn(f'{pids[0]}  running  ', run('resume', str(pids[0])).stdout)
+                self.assertEqual(run('resume', '#7').returncode, 1)
+
                 ambiguous = run('stop')
                 self.assertEqual(ambiguous.returncode, 1)
                 self.assertIn(f'{pids[0]} (#7 Review), {pids[1]} (Other)', ambiguous.stderr)
@@ -487,8 +504,7 @@ class TerminalLabelTests(unittest.TestCase):
             stack.enter_context(patch.object(kettyl, 'settings', return_value=(0, False, 1, 1, True, [])))
             desktop = stack.enter_context(patch.object(kettyl, 'desktop_notify', side_effect=OSError(name)))
             clock = stack.enter_context(patch.object(kettyl.time, 'monotonic', return_value=0))
-            stack.enter_context(patch.object(kettyl.time, 'sleep',
-                                            side_effect=lambda delay: setattr(clock, 'return_value', delay)))
+            stack.enter_context(patch.object(kettyl.select, 'select', side_effect=advance(clock)))
             stdout = stack.enter_context(redirect_stdout(io.StringIO()))
             stderr = stack.enter_context(redirect_stderr(io.StringIO()))
             kettyl.main()
@@ -572,9 +588,7 @@ class WebhookTests(unittest.TestCase):
             stack.enter_context(patch.object(kettyl.sys, 'stdin', io.StringIO()))
             stack.enter_context(patch.object(kettyl, 'desktop_notify'))
             clock = stack.enter_context(patch.object(kettyl.time, 'monotonic', return_value=0))
-            stack.enter_context(patch.object(kettyl.time, 'sleep',
-                                            side_effect=lambda delay: setattr(
-                                                clock, 'return_value', clock.return_value + delay)))
+            stack.enter_context(patch.object(kettyl.select, 'select', side_effect=advance(clock)))
             stack.enter_context(redirect_stdout(io.StringIO()))
             stderr = stack.enter_context(redirect_stderr(io.StringIO()))
             kettyl.main()
