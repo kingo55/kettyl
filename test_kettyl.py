@@ -634,7 +634,7 @@ class WebhookTests(unittest.TestCase):
 
     def test_started_and_completed_are_delivered_in_order(self):
         with receiver() as (base, posts):
-            stderr, history = self.run_main(f'[webhook:all]\nurl = {base}/all\n'
+            stderr, history = self.run_main(f'heads_up_seconds = 9\n[webhook:all]\nurl = {base}/all\n'
                                             f'[webhook:done]\nurl = {base}/done\nevents = completed\n',
                                             '5', 'Tea <b>')
         self.assertEqual(stderr, '')
@@ -655,8 +655,9 @@ class WebhookTests(unittest.TestCase):
         self.assertEqual((completed['state'], completed['elapsed_seconds'], completed['remaining_seconds'],
                           completed['ends_at']), ('completed', 5.0, 0, None))
         for body in (started, completed):
-            self.assertEqual((body['name'], body['planned_seconds'], body['started_at'], body['color']),
-                             ('Tea <b>', 5, started['started_at'], started['color']))
+            self.assertEqual((body['name'], body['planned_seconds'], body['started_at'], body['color'],
+                              body['heads_up_seconds']),
+                             ('Tea <b>', 5, started['started_at'], started['color'], 9))
         began = datetime.fromisoformat(started['started_at'])
         self.assertEqual(began.utcoffset(), timedelta(0))
         self.assertAlmostEqual((datetime.fromisoformat(started['ends_at']) - began).total_seconds(), 5, delta=1)

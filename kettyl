@@ -894,7 +894,8 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
         iso = lambda stamp: datetime.fromtimestamp(stamp, timezone.utc).isoformat()
         payload = dict(state=state, name=name, color=color, planned_seconds=seconds,
                        elapsed_seconds=round(active, 3), remaining_seconds=round(left, 3),
-                       started_at=iso(started), ends_at=iso(time.time() + left) if running else None)
+                       started_at=iso(started), ends_at=iso(time.time() + left) if running else None,
+                       heads_up_seconds=heads_up or None)
         if session:
             session.write(payload)
         if hooks:

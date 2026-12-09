@@ -125,6 +125,7 @@ Each request is a JSON object, sent with `Content-Type: application/json` and `U
 | `remaining_seconds` | Seconds left; `0` once completed. |
 | `started_at` | UTC start time, ISO 8601. |
 | `ends_at` | Projected UTC finish time while running, otherwise `null`. |
+| `heads_up_seconds` | The configured `heads_up_seconds`, or `null` when it is `0`. A receiver can act at `ends_at` minus this to line up with the heads-up click. |
 
 Delivery happens in the background and never slows the timer. Requests time out after 5 seconds and aren’t retried. If a webhook fails, kettyl prints one warning per webhook per session (naming the section, never the URL) and keeps sending later events. Quitting waits up to 5 seconds for pending events, so a `cancelled` or `completed` event isn’t lost.
 
