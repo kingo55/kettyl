@@ -23,7 +23,8 @@ import random
 import time
 
 
-DEFAULTS = {'seconds': '1500', 'sound': 'yes', 'reminders': '2', 'interval': '30', 'log_sessions': 'yes'}
+DEFAULTS = {'seconds': '1500', 'sound': 'yes', 'countdown_ticks': '5', 'heads_up_seconds': '0', 'reminders': '2',
+            'interval': '30', 'log_sessions': 'yes'}
 EVENTS = ('started', 'paused', 'resumed', 'extended', 'restarted', 'renamed', 'completed', 'cancelled')
 ACTION_EVENTS = {'pause': 'paused', 'resume': 'resumed', 'extend5': 'extended', 'extend10': 'extended',
                  'restart': 'restarted', 'label': 'renamed'}
@@ -53,9 +54,11 @@ def settings():
     names = [s for s in sections if s.startswith('webhook:')]
     if unknown or len(names) != len(sections):
         raise ValueError(f'unexpected config section or keys in {CONFIG}')
-    seconds, reminders, interval = (cfg.getint(k) for k in ('seconds', 'reminders', 'interval'))
-    if min(seconds, reminders) < 0 or interval < 1:
-        raise ValueError('seconds/reminders must be nonnegative; interval must be positive')
+    seconds, ticks, heads_up, reminders, interval = (
+        cfg.getint(k) for k in ('seconds', 'countdown_ticks', 'heads_up_seconds', 'reminders', 'interval'))
+    if min(seconds, ticks, heads_up, reminders) < 0 or interval < 1:
+        raise ValueError('seconds/countdown_ticks/heads_up_seconds/reminders must be nonnegative; '
+                         'interval must be positive')
     hooks = []
     for section in names:
         # Never echo the URL: it contains the webhook's secret id.
@@ -69,7 +72,7 @@ def settings():
         if not set(events) <= set(EVENTS):
             raise ValueError(f'unknown event in [{section}] in {CONFIG}; use: {", ".join(EVENTS)}')
         hooks.append((section[8:], url, frozenset(events)))
-    return seconds, cfg.getboolean('sound'), reminders, interval, cfg.getboolean('log_sessions'), hooks
+    return seconds, cfg.getboolean('sound'), ticks, heads_up, reminders, interval, cfg.getboolean('log_sessions'), hooks
 
 
 KETTLE_ART = '''<g fill="currentColor">
@@ -773,6 +776,13 @@ def play_countdown_cue():
         print('\a', end='', flush=True)
 
 
+def play_heads_up_cue():
+    if sys.platform == 'darwin':
+        subprocess.Popen(['/usr/bin/afplay', '-v', '0.4', '/System/Library/Sounds/Tink.aiff'])
+    else:
+        play_countdown_cue()
+
+
 def finish_preview(label, finish):
     return f'{label} — finishes at {datetime.fromtimestamp(finish):%X}'
 
@@ -834,7 +844,7 @@ class Webhooks:
 
 
 def run_session(name, started, seconds, preview, sound, reminders, interval, logging, menu, *, hooks=None,
-                color=COLORS[0], session=None, control=None):
+                color=COLORS[0], session=None, control=None, countdown_ticks=5, heads_up=0):
     segment_start = time.monotonic()
     deadline = segment_start + seconds
     total = seconds
@@ -976,8 +986,13 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
                 wake_at = None
             elif completed is None:
                 left = max(1, math.ceil(deadline - now))
-                if left != previous_left and sound and left <= 5:
-                    play_countdown_cue()
+                if left != previous_left and sound:
+                    if left <= countdown_ticks:
+                        play_countdown_cue()
+                    elif previous_left is not None and previous_left > heads_up >= left:
+                        # Only on counting down through the mark: not at the start of a
+                        # short timer, nor again when resuming below it.
+                        play_heads_up_cue()
                 if terminal and (left != previous_left or redraw):
                     print(f'\r{left // 60:02}:{left % 60:02} remaining\033[K', end='', flush=True)
                 previous_left = left
@@ -1227,7 +1242,7 @@ def main():
     cli.add_argument('--detach', action='store_true',
                      help='run in the background and return; manage it with the other commands')
     args = cli.parse_args()
-    default, sound, reminders, interval, logging, hooks = settings()
+    default, sound, ticks, heads_up, reminders, interval, logging, hooks = settings()
     seconds = default if args.seconds is None else args.seconds
     started = time.time()
     name = (args.name or '').strip() or None
@@ -1248,7 +1263,8 @@ def main():
     try:
         with menu_status(not args.no_menu, color) as menu, signal_control() as control:
             run_session(name, started, seconds, preview, sound, reminders, interval, logging, menu,
-                        hooks=webhooks, color=color, session=session, control=control)
+                        hooks=webhooks, color=color, session=session, control=control,
+                        countdown_ticks=ticks, heads_up=heads_up)
     finally:
         if webhooks:
             webhooks.close()

@@ -351,6 +351,43 @@ class NotificationFailureTests(unittest.TestCase):
                 self.assertEqual(log.call_args.args[3:], (0, 300, 'completed'))
 
 
+class CountdownCueTests(unittest.TestCase):
+    def test_heads_up_plays_once_when_counting_down_through_the_mark(self):
+        # (duration, pause/resume times, expected heads-up cues); pausing after the mark must not replay it.
+        for seconds, pause, expected in ((20, None, 1), (15, None, 0), (20, (5.5, 50), 1), (20, (3.5, 50), 1)):
+            with self.subTest(seconds=seconds, pause=pause), ExitStack() as stack:
+                stack.enter_context(redirect_stdout(io.StringIO()))
+                stack.enter_context(patch.object(kettyl.sys, 'stdin', io.StringIO()))
+                clock = stack.enter_context(patch.object(kettyl.time, 'monotonic', return_value=0))
+                stack.enter_context(patch.object(kettyl, 'desktop_notify'))
+                stack.enter_context(patch.object(kettyl, 'play_linux_sound'))
+                cue = stack.enter_context(patch.object(kettyl, 'play_countdown_cue'))
+                heads_up = stack.enter_context(patch.object(kettyl, 'play_heads_up_cue'))
+                menu = Mock(active=True)
+                events = []
+                if pause:
+                    events = [(pause[0], {'action': 'pause'}), (pause[1], {'action': 'resume'})]
+                events = iter(events + [(200, {'action': 'end'})])
+                event = next(events)
+
+                def wait(readers, writers, errors, delay):
+                    nonlocal event
+                    wake = float('inf') if delay is None else clock.return_value + delay
+                    if event[0] <= wake:
+                        clock.return_value, action = event
+                        menu.actions.return_value = [action]
+                        event = next(events, None)
+                        return [menu.process.stdout], [], []
+                    clock.return_value = wake
+                    return [], [], []
+
+                stack.enter_context(patch.object(kettyl.select, 'select', side_effect=wait))
+                kettyl.run_session('Tea', 0, seconds, 'Tea', True, 0, 5, False, menu,
+                                   countdown_ticks=3, heads_up=15)
+                self.assertEqual(heads_up.call_count, expected)
+                self.assertEqual(cue.call_count, 3)
+
+
 class PauseTests(unittest.TestCase):
     def test_menu_pause_excludes_break_from_completed_and_cancelled_sessions(self):
         for resume, extend in ((False, False), (True, False), (True, True)):
@@ -501,7 +538,7 @@ class TerminalLabelTests(unittest.TestCase):
             stack.enter_context(patch.dict(kettyl.os.environ, XDG_STATE_HOME=root))
             stack.enter_context(patch.object(kettyl.sys, 'argv', ['kettyl', '--no-menu', '0', name]))
             stack.enter_context(patch.object(kettyl.sys, 'stdin', io.StringIO()))
-            stack.enter_context(patch.object(kettyl, 'settings', return_value=(0, False, 1, 1, True, [])))
+            stack.enter_context(patch.object(kettyl, 'settings', return_value=(0, False, 5, 0, 1, 1, True, [])))
             desktop = stack.enter_context(patch.object(kettyl, 'desktop_notify', side_effect=OSError(name)))
             clock = stack.enter_context(patch.object(kettyl.time, 'monotonic', return_value=0))
             stack.enter_context(patch.object(kettyl.select, 'select', side_effect=advance(clock)))

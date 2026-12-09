@@ -79,12 +79,14 @@ Create `~/.config/kettyl/config.ini` to change the defaults (`$XDG_CONFIG_HOME/k
 [timer]
 seconds = 1500
 sound = yes
+countdown_ticks = 5
+heads_up_seconds = 0
 reminders = 2
 interval = 30
 log_sessions = yes
 ```
 
-`interval` is seconds between reminders; `reminders = 0` keeps only the completion alert. With sound on, the final five seconds each get a Pop on macOS or a short sound-theme cue on Linux. Linux uses `paplay` or `pw-play` for countdown, completion, and reminder sounds, even when output is captured; without a player or sound file it falls back to the bell in an interactive terminal. `sound = no` mutes the cues and alerts.
+`interval` is seconds between reminders; `reminders = 0` keeps only the completion alert. With sound on, each of the final `countdown_ticks` seconds gets a Pop on macOS or a short sound-theme cue on Linux; `countdown_ticks = 0` turns the ticks off without muting the alerts. Set `heads_up_seconds` for one earlier warning, such as `heads_up_seconds = 15`: a single quiet click on macOS (the countdown cue on Linux) when that much time is left. It is skipped for timers that start at or below the mark, and `0` disables it. Linux uses `paplay` or `pw-play` for countdown, completion, and reminder sounds, even when output is captured; without a player or sound file it falls back to the bell in an interactive terminal. `sound = no` mutes the cues and alerts.
 
 History is local: `~/.local/state/kettyl/sessions.jsonl` (or `$XDG_STATE_HOME/kettyl/sessions.jsonl`). Each line records the final label, UTC start/end times, original planned seconds, accumulated active seconds and completed/cancelled status. Pauses don’t create separate entries or count as active time; neither does waiting at **Done**. Extensions and restarts share one entry, so active time can exceed planned time. End the current timer and start a new one when switching tasks so the time stays under the right label. Terminal output escapes control characters in labels without changing the saved label. Set `log_sessions = no` to stop writing new entries.
 
