@@ -6,9 +6,11 @@ kettyl is a foreground focus timer for macOS and Linux. Start a session in a ter
 
 ## Install and start
 
-You need Python 3.8 or later. Open Terminal in the directory containing `kettyl` and run:
+You need Python 3.8 or later. Clone the repository and run the installer:
 
 ```sh
+git clone https://github.com/kingo55/kettyl.git
+cd kettyl
 ./install.sh
 kettyl 15m "Review PR"
 ```
@@ -118,7 +120,7 @@ Each request is a JSON object, sent with `Content-Type: application/json` and `U
 | --- | --- |
 | `event` | One of the events above. |
 | `state` | `running`, `paused`, `completed` or `cancelled`, after the event. |
-| `name` | The session label as typed, or `null`. |
+| `name` | The session label with surrounding whitespace trimmed, or `null`. |
 | `color` | Timer color: `blue`, `green`, `orange`, `purple`, `pink` or `teal`. Random per session; only editable from the macOS menu (**Edit Session**), where a change is sent as `renamed`. |
 | `planned_seconds` | Original duration in seconds. |
 | `elapsed_seconds` | Active seconds so far; pauses and waiting at **Done** don’t count. |
@@ -127,7 +129,7 @@ Each request is a JSON object, sent with `Content-Type: application/json` and `U
 | `ends_at` | Projected UTC finish time while running, otherwise `null`. |
 | `heads_up_seconds` | The configured `heads_up_seconds`, or `null` when it is `0`. A receiver can act at `ends_at` minus this to line up with the heads-up click. |
 
-Delivery happens in the background and never slows the timer. Requests time out after 5 seconds and aren’t retried. If a webhook fails, kettyl prints one warning per webhook per session (naming the section, never the URL) and keeps sending later events. Quitting waits up to 5 seconds for pending events, so a `cancelled` or `completed` event isn’t lost.
+Delivery happens in the background and never slows the timer. Requests time out after 5 seconds and aren’t retried. If a webhook fails, kettyl prints one warning per webhook per session (naming the section, never the URL) and keeps sending later events. Quitting waits up to 5 seconds for pending events; a `cancelled` or `completed` event can still be lost if an endpoint is slower than that.
 
 The URL is a secret, because webhook URLs usually contain an access id. Run `chmod 600 ~/.config/kettyl/config.ini`. Session labels are sent to the URL too, so don’t point a webhook at a service you wouldn’t trust with them.
 
@@ -164,3 +166,5 @@ For notification bugs, include your OS and Python versions, the command and rele
 ## License
 
 kettyl is licensed under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`).
+
+Copyright © 2026 Robert Kingston.
