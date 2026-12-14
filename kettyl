@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 Robert Kingston
 from contextlib import contextmanager
 import argparse
 import configparser
+import hashlib
 import json
 import math
 from datetime import datetime, timezone
@@ -48,14 +51,20 @@ def settings():
             parser.read_file(f)
     except FileNotFoundError:
         pass
+    except (configparser.Error, UnicodeError):
+        raise ValueError(f'invalid config syntax in {CONFIG}') from None
     cfg = parser['timer']
     unknown = set(cfg) - DEFAULTS.keys()
     sections = [s for s in parser.sections() if s != 'timer']
     names = [s for s in sections if s.startswith('webhook:')]
     if unknown or len(names) != len(sections):
         raise ValueError(f'unexpected config section or keys in {CONFIG}')
-    seconds, ticks, heads_up, reminders, interval = (
-        cfg.getint(k) for k in ('seconds', 'countdown_ticks', 'heads_up_seconds', 'reminders', 'interval'))
+    try:
+        seconds, ticks, heads_up, reminders, interval = (
+            cfg.getint(k) for k in ('seconds', 'countdown_ticks', 'heads_up_seconds', 'reminders', 'interval'))
+        sound, logging = cfg.getboolean('sound'), cfg.getboolean('log_sessions')
+    except ValueError:
+        raise ValueError(f'invalid timer setting in {CONFIG}') from None
     if min(seconds, ticks, heads_up, reminders) < 0 or interval < 1:
         raise ValueError('seconds/countdown_ticks/heads_up_seconds/reminders must be nonnegative; '
                          'interval must be positive')
@@ -72,7 +81,7 @@ def settings():
         if not set(events) <= set(EVENTS):
             raise ValueError(f'unknown event in [{section}] in {CONFIG}; use: {", ".join(EVENTS)}')
         hooks.append((section[8:], url, frozenset(events)))
-    return seconds, cfg.getboolean('sound'), ticks, heads_up, reminders, interval, cfg.getboolean('log_sessions'), hooks
+    return seconds, sound, ticks, heads_up, reminders, interval, logging, hooks
 
 
 KETTLE_ART = '''<g fill="currentColor">
@@ -518,7 +527,6 @@ def linux_menu_helper(color):
             send('unavailable', reason='indicator')
             return
     from gi.repository import Gio, GLib
-    import signal
 
     watcher_name = 'org.kde.StatusNotifierWatcher'
     watcher = Gio.DBusProxy.new_for_bus_sync(
@@ -699,7 +707,8 @@ class MenuStatus:
 @contextmanager
 def menu_status(enabled, color=COLORS[0]):
     linux = sys.platform.startswith('linux')
-    if not enabled or (linux and not os.environ.get('DBUS_SESSION_BUS_ADDRESS')):
+    if not enabled or (linux and not (os.environ.get('DBUS_SESSION_BUS_ADDRESS') or
+                                      os.environ.get('XDG_RUNTIME_DIR'))):
         yield None
         return
     if sys.platform == 'darwin':
@@ -810,6 +819,8 @@ class Webhooks:
 
     def deliver(self):
         from http.client import HTTPException
+        from socket import EAI_AGAIN, EAI_NONAME, gaierror, timeout
+        from ssl import SSLCertVerificationError, SSLError
         from urllib.error import HTTPError, URLError
         from urllib.request import Request, urlopen
         failed = set()
@@ -819,24 +830,35 @@ class Webhooks:
                 return
             body, targets = job
             for name, url in targets:
-                request = Request(url, body, {'Content-Type': 'application/json', 'User-Agent': 'kettyl'},
-                                  method='POST')
                 try:
+                    request = Request(url, body, {'Content-Type': 'application/json', 'User-Agent': 'kettyl'},
+                                      method='POST')
                     with urlopen(request, timeout=5):
                         pass
-                except (OSError, HTTPException) as error:
+                except (OSError, HTTPException, ValueError) as error:
                     if name in failed:
                         continue
                     failed.add(name)
-                    # Exception text may echo the request (URL); keep only the cause.
+                    # Report known system causes without echoing request or certificate text.
+                    cause = error.reason if isinstance(error, URLError) else error
                     if isinstance(error, HTTPError):
                         reason = f'HTTP {error.code}'
-                    elif isinstance(error, URLError):
-                        reason = str(error.reason)
-                    elif isinstance(error, OSError):
-                        reason = str(error)
+                    elif isinstance(cause, gaierror):
+                        reason = {EAI_AGAIN: 'temporary DNS lookup failure',
+                                  EAI_NONAME: 'DNS name not found'}.get(cause.errno, 'DNS lookup failed')
+                    elif isinstance(cause, SSLCertVerificationError):
+                        reason = 'TLS certificate verification failed'
+                    elif isinstance(cause, SSLError):
+                        detail = getattr(cause, 'reason', None)
+                        reason = 'TLS error'
+                        if detail and re.fullmatch(r'[A-Z0-9_]+', detail):
+                            reason += ': ' + detail.replace('_', ' ').lower()
+                    elif isinstance(cause, (TimeoutError, timeout)):
+                        reason = 'request timed out'
+                    elif isinstance(cause, OSError) and cause.errno is not None:
+                        reason = os.strerror(cause.errno)
                     else:
-                        reason = type(error).__name__
+                        reason = type(cause).__name__ if isinstance(cause, BaseException) else 'URL error'
                     if sys.stdout.isatty():
                         print('\r\033[K', end='', flush=True)
                     print(f'kettyl: webhook {terminal_text(name)} failed (further failures not reported): '
@@ -929,6 +951,8 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
                     redraw = warn_panel(message.get('reason', 'startup'), clear=terminal and
                                         paused_left is None and previous_left is not None)
                     continue
+                if action == 'terminate':
+                    raise Terminated(message['signum'])
                 if action == 'toggle':
                     action = 'pause' if paused_left is None else 'resume'
                 if action == 'end':
@@ -1022,10 +1046,10 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
             ready, _, _ = select.select(sources, [], [], delay)
             if sys.stdin in ready:
                 command = os.read(sys.stdin.fileno(), 4096)
-                if completed is not None:
-                    return
                 if not command:
                     interactive = False
+                elif completed is not None:
+                    return
                 elif b'p' in command.splitlines():
                     actions.append({'action': 'toggle'})
             if menu and menu.active and menu.process.stdout in ready:
@@ -1033,7 +1057,9 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
             if control in ready:
                 # One byte per signal received; see signal_control.
                 for signum in os.read(control, 64):
-                    if signum in CONTROL_SIGNALS:
+                    if signum in END_SIGNALS:
+                        actions.append({'action': 'terminate', 'signum': signum})
+                    elif signum in CONTROL_SIGNALS:
                         actions.append({'action': CONTROL_SIGNALS[signum]})
     except KeyboardInterrupt:
         if completed is None:
@@ -1055,43 +1081,70 @@ class Terminated(KeyboardInterrupt):
         self.signum = signum
 
 
-def terminate(signum, _frame):
-    # Shutdown is already under way after the first signal.
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    signal.signal(signal.SIGHUP, signal.SIG_IGN)
-    raise Terminated(signum)
-
-
 def state_dir():
     return Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state') / 'kettyl'
 
 
+def process_identity(pid):
+    result = subprocess.run(['ps', '-ww', '-p', str(pid), '-o', 'stat=', '-o', 'lstart=', '-o', 'command='],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            env=dict(os.environ, LC_ALL='C', TZ='UTC'))
+    output = result.stdout.split(None, 1)
+    if not result.returncode and len(output) == 2:
+        if not output[0].startswith(b'Z'):
+            return hashlib.sha256(output[1]).hexdigest()
+        return None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return None
+    raise OSError('could not identify timer process; ps must support -ww and -o lstart=')
+
+
 class SessionFile:
-    # Live state of this timer for `kettyl status` and `kettyl stop`; removed when the timer exits.
-    def __init__(self):
-        self.path = state_dir() / 'running' / f'{os.getpid()}.json'
+    # Live state for the timer controls; removed after history and webhooks.
+    def __init__(self, ready=None):
+        self.pid = os.getpid()
+        self.path = state_dir() / 'running' / f'{self.pid}.json'
+        self.identity = None
+        self.ready = ready
         self.failed = False
 
     def write(self, payload):
         if self.failed:
             return
-        scratch = self.path.with_suffix('.tmp')
         try:
+            if self.identity is None:
+                self.identity = process_identity(self.pid)
+                if self.identity is None:
+                    raise OSError('could not identify timer process')
             for folder in (self.path.parent.parent, self.path.parent):
                 folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            scratch = self.path.with_suffix('.tmp')
             with open(scratch, 'w', opener=lambda p, f: os.open(p, f, 0o600)) as f:
-                json.dump(dict(payload, id=os.getpid(), updated_at=time.time()), f)
-            os.replace(scratch, self.path)  # Readers never see a partial record.
+                json.dump(dict(payload, id=self.pid, identity=self.identity, updated_at=time.time()), f)
+            os.replace(scratch, self.path)
         except OSError as error:
+            if self.ready is not None and self.identity is not None:
+                raise
             self.failed = True
-            print(f'kettyl: status and stop unavailable for this timer: {terminal_text(str(error))}',
+            print(f'kettyl: status and timer controls unavailable: {terminal_text(str(error))}',
                   file=sys.stderr)
+        if self.ready is not None:
+            try:
+                os.write(self.ready, b'0' if self.failed else b'1')
+            except BrokenPipeError:
+                pass  # The launching terminal is already gone.
+            finally:
+                os.close(self.ready)
+                self.ready = None
 
     def remove(self):
-        try:
-            self.path.unlink()
-        except OSError:
-            pass
+        if self.identity is not None:
+            try:
+                self.path.unlink()
+            except OSError:
+                pass
 
 
 def running_sessions(selector=None):
@@ -1099,24 +1152,28 @@ def running_sessions(selector=None):
     sessions = []
     for path in (state_dir() / 'running').glob('*.json'):
         try:
-            record = json.loads(path.read_text())
-            pid = record['id']
-            # A killed timer leaves its file behind, and its pid may since belong to another program.
-            command = subprocess.run(['ps', '-p', str(pid), '-o', 'command='], stdin=subprocess.DEVNULL,
-                                     capture_output=True, text=True).stdout
-            if 'kettyl' not in command:
-                path.unlink()
-                continue
+            with path.open() as f:
+                record = json.load(f)
+                pid = record['id']
+                if type(pid) is not int or pid <= 0 or path.name != f'{pid}.json':
+                    continue
+                identity = process_identity(pid)
+                if identity is None or identity != record.get('identity'):
+                    # Skip removal if the record was replaced while ps ran.
+                    if os.path.samestat(path.stat(), os.fstat(f.fileno())):
+                        path.unlink()
+                    continue
             if record['state'] == 'running':
                 gone = min(max(0, now - record['updated_at']), record['remaining_seconds'])
                 record['remaining_seconds'] = round(record['remaining_seconds'] - gone, 3)
                 record['elapsed_seconds'] = round(record['elapsed_seconds'] + gone, 3)
             del record['updated_at']
-            name = record['name'] or ''
+            if selector == str(pid):
+                return [record]
+            if selector is None or (record['name'] or '').startswith(selector):
+                sessions.append(record)
         except (OSError, ValueError, KeyError, TypeError):
             continue  # Exited meanwhile, or not a session file.
-        if selector is None or selector == str(pid) or name.startswith(selector):
-            sessions.append(record)
     return sorted(sessions, key=lambda record: record['started_at'])
 
 
@@ -1132,15 +1189,16 @@ def describe_session(record):
 
 # `kettyl pause` and `kettyl resume` reach a running timer as these signals.
 CONTROL_SIGNALS = {signal.SIGUSR1: 'pause', signal.SIGUSR2: 'resume'}
+END_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
 
 
 @contextmanager
 def signal_control():
-    # Signals arrive as bytes on a pipe, so they wake the session's select() like any other input.
+    # Wake select() without throwing halfway through a state transition or its cleanup.
     reader, writer = os.pipe()
     os.set_blocking(writer, False)
     previous = signal.set_wakeup_fd(writer, warn_on_full_buffer=False)
-    handlers = {signum: signal.signal(signum, lambda *_: None) for signum in CONTROL_SIGNALS}
+    handlers = {signum: signal.signal(signum, lambda *_: None) for signum in (*CONTROL_SIGNALS, *END_SIGNALS)}
     try:
         yield reader
     finally:
@@ -1151,8 +1209,13 @@ def signal_control():
         os.close(writer)
 
 
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        super().error(terminal_text(message))
+
+
 def manage(command, argv):
-    cli = argparse.ArgumentParser(prog=f'kettyl {command}', description={
+    cli = Parser(prog=f'kettyl {command}', description={
         'status': 'List running timers; exits 1 when there are none',
         'pause': 'Pause a running timer',
         'resume': 'Resume a paused timer',
@@ -1164,6 +1227,7 @@ def manage(command, argv):
     sessions = running_sessions(args.timer)
     if command == 'status':
         for record in sessions:
+            del record['identity']
             print(json.dumps(record) if args.json else describe_session(record))
         if not sessions and not args.json:
             print('No timers running.' if args.timer is None else 'No matching timer running.')
@@ -1174,60 +1238,70 @@ def manage(command, argv):
         raise ValueError('several timers match; pass an id: ' + ', '.join(
             f'{record["id"]} ({record["name"] or "Focus session"})' for record in sessions))
     record, = sessions
-    pid = record['id']
-    give_up = time.monotonic() + 15
-    if command == 'stop':
-        path = state_dir() / 'running' / f'{pid}.json'
-        os.kill(pid, signal.SIGTERM)
-        # The timer removes its file last, after writing history and sending webhooks.
-        while path.exists():
-            if time.monotonic() > give_up:
-                raise ValueError(f'timer {pid} did not stop')
-            time.sleep(0.05)
-        print(f'Stopped timer {pid}: {terminal_text(record["name"] or "Focus session")}')
-        return
-    wanted, signum = ('paused', signal.SIGUSR1) if command == 'pause' else ('running', signal.SIGUSR2)
-    if record['state'] == wanted or record['state'] == 'completed':
+    pid, identity = record['id'], record['identity']
+    wanted, signum = {'stop': (None, signal.SIGTERM), 'pause': ('paused', signal.SIGUSR1),
+                      'resume': ('running', signal.SIGUSR2)}[command]
+    if wanted and record['state'] in (wanted, 'completed'):
         raise ValueError(f'timer {pid} is already {record["state"]}')
+    give_up = time.monotonic() + 15
+    path = state_dir() / 'running' / f'{pid}.json'
+    if process_identity(pid) != identity:
+        raise ValueError(f'timer {pid} is no longer running')
     os.kill(pid, signum)
-    while record['state'] != wanted:
+    while True:
+        try:
+            with path.open() as f:
+                current = json.load(f)
+        except FileNotFoundError:
+            current = {}
+        if current.get('identity') != identity:
+            if wanted is None:
+                print(f'Stopped timer {pid}: {terminal_text(record["name"] or "Focus session")}')
+                return
+            break
+        if wanted is not None and current['state'] == wanted:
+            print(describe_session(current))
+            return
+        if (wanted is not None and current['state'] == 'completed') or time.monotonic() > give_up:
+            break
         time.sleep(0.05)
-        current = running_sessions(str(pid))
-        if not current or current[0]['state'] == 'completed' or time.monotonic() > give_up:
-            raise ValueError(f'timer {pid} did not {command}')
-        record, = current
-    print(describe_session(record))
+    raise ValueError(f'timer {pid} did not {command}')
 
 
 def detach(seconds, name, no_menu):
     root = state_dir()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     log = root / 'detached.log'
-    command = [sys.executable, str(Path(__file__).resolve()), *(['--no-menu'] if no_menu else []),
-               '--', str(seconds), *([name] if name else [])]
-    # Its own session: the timer outlives this terminal, SSH connection or agent tool call.
-    with open(log, 'ab', opener=lambda p, f: os.open(p, f, 0o600)) as output:
-        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=output,
-                                   start_new_session=True)
-    session = root / 'running' / f'{process.pid}.json'
-    give_up = time.monotonic() + 10
-    while not session.exists() and process.poll() is None and time.monotonic() < give_up:
-        time.sleep(0.02)
-    if process.poll():
-        raise ValueError(f'detached timer failed to start; see {log}')
-    return process.pid
+    reader, writer = os.pipe()
+    try:
+        try:
+            command = [sys.executable, str(Path(__file__).resolve()), '--detached-ready-fd', str(writer),
+                       *(['--no-menu'] if no_menu else []), '--', str(seconds), *([name] if name else [])]
+            # The new session outlives this terminal; its pipe acknowledges startup even for a zero timer.
+            with open(log, 'ab', opener=lambda p, f: os.open(p, f, 0o600)) as output:
+                process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=output,
+                                           start_new_session=True, pass_fds=(writer,))
+        finally:
+            os.close(writer)
+        ready = os.read(reader, 1) if select.select([reader], [], [], 10)[0] else b''
+        if not ready:
+            process.terminate()
+            raise ValueError(f'detached timer failed to start; see {log}')
+        if ready == b'0':
+            print(f'kettyl: status and timer controls unavailable for timer {process.pid}; see {terminal_text(str(log))}',
+                  file=sys.stderr)
+        return process.pid
+    finally:
+        os.close(reader)
 
 
 def main():
     if sys.argv[1:2] in (['status'], ['pause'], ['resume'], ['stop']):
         return manage(sys.argv[1], sys.argv[2:])
 
-    class Parser(argparse.ArgumentParser):
-        def error(self, message):
-            super().error(terminal_text(message))
-
     cli = Parser(description='Focus timer', epilog='Other commands: kettyl status [timer] [--json], '
-                 f'kettyl pause [timer], kettyl resume [timer], kettyl stop [timer]. Configuration: {CONFIG}')
+                 'kettyl pause [timer], kettyl resume [timer], kettyl stop [timer]. '
+                 f'Configuration: {terminal_text(str(CONFIG))}')
     def duration(value):
         units = {'s': 1, 'm': 60, 'h': 3600}
         suffix = value[-1:].lower()
@@ -1242,6 +1316,7 @@ def main():
     cli.add_argument('--no-menu', action='store_true', help='disable the menu bar or panel timer')
     cli.add_argument('--detach', action='store_true',
                      help='run in the background and return; manage it with the other commands')
+    cli.add_argument('--detached-ready-fd', type=int, help=argparse.SUPPRESS)
     args = cli.parse_args()
     default, sound, ticks, heads_up, reminders, interval, logging, hooks = settings()
     seconds = default if args.seconds is None else args.seconds
@@ -1255,21 +1330,20 @@ def main():
         pid = detach(seconds, name, args.no_menu)
         print(f'Started timer {pid}: {terminal_text(preview)} ({seconds}s)', flush=True)
         return
-    signal.signal(signal.SIGTERM, terminate)
-    signal.signal(signal.SIGHUP, terminate)
     print(f'{terminal_text(preview)} ({seconds}s)', flush=True)
     webhooks = Webhooks(hooks) if hooks else None
     color = random.choice(COLORS)
-    session = SessionFile()
-    try:
-        with menu_status(not args.no_menu, color) as menu, signal_control() as control:
-            run_session(name, started, seconds, preview, sound, reminders, interval, logging, menu,
-                        hooks=webhooks, color=color, session=session, control=control,
-                        countdown_ticks=ticks, heads_up=heads_up)
-    finally:
-        if webhooks:
-            webhooks.close()
-        session.remove()
+    session = SessionFile(args.detached_ready_fd)
+    with signal_control() as control:
+        try:
+            with menu_status(not args.no_menu, color) as menu:
+                run_session(name, started, seconds, preview, sound, reminders, interval, logging, menu,
+                            hooks=webhooks, color=color, session=session, control=control,
+                            countdown_ticks=ticks, heads_up=heads_up)
+        finally:
+            if webhooks:
+                webhooks.close()
+            session.remove()
 
 
 def log_session(name, started, ended, seconds, elapsed, status):

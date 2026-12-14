@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 Robert Kingston
+
 import io
 import json
 import os
@@ -6,6 +9,7 @@ import signal
 import subprocess
 import sys
 import socket
+import ssl
 import time
 import unittest
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
@@ -54,6 +58,8 @@ class LinuxNotificationTests(unittest.TestCase):
                 stack.enter_context(patch.dict(kettyl.os.environ, PATH=str(root),
                                                CAPTURE=str(capture), XDG_STATE_HOME=str(root)))
                 os.environ.pop('DBUS_SESSION_BUS_ADDRESS', None)
+                os.environ.pop('XDG_RUNTIME_DIR', None)
+                stack.enter_context(patch.object(kettyl, 'process_identity', return_value='identity'))
                 stack.enter_context(patch.object(kettyl, 'CONFIG', config))
                 stack.enter_context(patch.object(kettyl.sys, 'platform', 'linux'))
                 stack.enter_context(patch.object(kettyl.sys, 'argv', ['kettyl', '--', '0', name]))
@@ -131,13 +137,14 @@ class LinuxMenuTests(unittest.TestCase):
             with kettyl.menu_status(False) as menu:
                 self.assertIsNone(menu)
             start.assert_not_called()
-            with patch.dict(os.environ, DBUS_SESSION_BUS_ADDRESS=''):
+            with patch.dict(os.environ, DBUS_SESSION_BUS_ADDRESS='', XDG_RUNTIME_DIR=''):
                 with kettyl.menu_status(True) as menu:
                     self.assertIsNone(menu)
             start.assert_not_called()
             self.assertEqual(stderr.getvalue(), '')
-            with kettyl.menu_status(True, 'teal') as menu:
-                self.assertFalse(menu.visible)
+            with patch.dict(os.environ, DBUS_SESSION_BUS_ADDRESS='', XDG_RUNTIME_DIR='/run/user/1'):
+                with kettyl.menu_status(True, 'teal') as menu:
+                    self.assertFalse(menu.visible)
             self.assertEqual(start.call_args.args[0][1:],
                              [str(Path(kettyl.__file__).resolve()), '--linux-menu-helper', 'teal'])
             start.return_value.terminate.assert_called_once_with()
@@ -456,8 +463,11 @@ class TerminationTests(unittest.TestCase):
                                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                       stderr=subprocess.DEVNULL) as process:
                     started = Path(tmp) / f'kettyl/running/{process.pid}.json'
+                    deadline = time.monotonic() + 5
                     while not started.exists():  # Written once the session is under way.
-                        self.assertIsNone(process.poll())
+                        if process.poll() is not None or time.monotonic() > deadline:
+                            process.kill()
+                            self.fail('timer never registered')
                         time.sleep(0.01)
                     process.send_signal(signum)
                     self.assertEqual(process.wait(10), 128 + signum)
@@ -470,6 +480,10 @@ class TerminationTests(unittest.TestCase):
 class DetachTests(unittest.TestCase):
     def test_detached_timers_are_listed_and_stopped(self):
         with TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'kettyl'
+            root.mkdir()
+            root.chmod(0o755)
+
             def run(*args):
                 env = dict(os.environ, XDG_STATE_HOME=tmp, XDG_CONFIG_HOME=tmp)
                 return subprocess.run([sys.executable, kettyl.__file__, *args], env=env, timeout=30,
@@ -481,13 +495,14 @@ class DetachTests(unittest.TestCase):
             pids = []
             try:
                 self.assertEqual(run('status').returncode, 1)
-                for name in ('#7 Review', 'Other'):
+                for name in ('#7 Review', None):
+                    name = str(pids[0]) + ' Other' if name is None else name
                     started = run('--detach', '--no-menu', '60', name)
                     self.assertEqual(started.returncode, 0, started.stderr)
                     pids.append(int(re.match(rf'Started timer (\d+): {name} — finishes at ', started.stdout)[1]))
                 first, second = status()
                 self.assertEqual([(r['id'], r['name'], r['state'], r['planned_seconds']) for r in (first, second)],
-                                 [(pids[0], '#7 Review', 'running', 60), (pids[1], 'Other', 'running', 60)])
+                                 [(pids[0], '#7 Review', 'running', 60), (pids[1], name, 'running', 60)])
                 self.assertTrue(0 < first['remaining_seconds'] <= 60)
                 self.assertIn(f'{pids[0]}  running  ', run('status', '#7').stdout)
 
@@ -504,15 +519,18 @@ class DetachTests(unittest.TestCase):
 
                 ambiguous = run('stop')
                 self.assertEqual(ambiguous.returncode, 1)
-                self.assertIn(f'{pids[0]} (#7 Review), {pids[1]} (Other)', ambiguous.stderr)
+                first_pid, second_pid = pids
+                self.assertIn(f'{first_pid} (#7 Review), {second_pid} ({name})', ambiguous.stderr)
                 self.assertEqual(run('stop', '#7').returncode, 0)
-                self.assertEqual([r['id'] for r in status()], [pids[1]])
-                self.assertEqual(run('stop', str(pids[1])).returncode, 0)
+                pids.remove(first_pid)
+                self.assertEqual([r['id'] for r in status()], [second_pid])
+                self.assertEqual(run('stop', str(second_pid)).returncode, 0)
+                pids.remove(second_pid)
                 self.assertEqual(run('status').returncode, 1)
                 self.assertEqual(run('stop').returncode, 1)
                 history = [json.loads(line) for line in (Path(tmp) / 'kettyl/sessions.jsonl').read_text().splitlines()]
                 self.assertEqual([(r['name'], r['status']) for r in history],
-                                 [('#7 Review', 'cancelled'), ('Other', 'cancelled')])
+                                 [('#7 Review', 'cancelled'), (name, 'cancelled')])
 
                 # A killed timer's leftover file is neither listed nor kept.
                 dead = subprocess.Popen([sys.executable, '-c', ''])
@@ -523,10 +541,65 @@ class DetachTests(unittest.TestCase):
                 self.assertFalse(stale.exists())
             finally:
                 for pid in pids:
-                    try:
-                        os.kill(pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
+                    run('stop', str(pid))
+
+    def test_detach_fails_if_timer_cannot_register(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'kettyl'
+            root.mkdir(mode=0o700)
+            (root / 'running').touch()
+            command = [sys.executable, kettyl.__file__]
+            env = dict(os.environ, XDG_STATE_HOME=tmp, XDG_CONFIG_HOME=tmp)
+            result = subprocess.run([*command, '--detach', '--no-menu', '60'], env=env,
+                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+            started = re.match(r'Started timer (\d+):', result.stdout)
+            if started:
+                subprocess.run([*command, 'stop', started[1]], env=env,
+                               stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('detached timer failed to start', result.stderr)
+            self.assertEqual(result.stdout, '')
+
+    def test_detach_keeps_running_when_ps_cannot_identify_timer(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ps = root / 'ps'
+            ps.write_text('#!/bin/sh\necho "ps: unsupported option" >&2\nexit 1\n')
+            ps.chmod(0o700)
+            result = subprocess.run([sys.executable, kettyl.__file__, '--detach', '--no-menu', '60', 'Tea'],
+                                    env=dict(os.environ, XDG_STATE_HOME=tmp, XDG_CONFIG_HOME=tmp, PATH=tmp),
+                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            pid = int(re.match(r'Started timer (\d+):', result.stdout)[1])
+            os.kill(pid, signal.SIGTERM)
+            self.assertIn('status and timer controls unavailable', result.stderr)
+            history = root / 'kettyl/sessions.jsonl'
+            deadline = time.monotonic() + 5
+            text = ''
+            while not text and time.monotonic() < deadline:
+                if history.exists():
+                    text = history.read_text()
+                if not text:
+                    time.sleep(0.01)
+            self.assertTrue(text, 'detached timer did not record its cancellation')
+            self.assertEqual(json.loads(text)['status'], 'cancelled')
+
+    def test_stale_record_does_not_target_an_unrelated_process(self):
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, XDG_STATE_HOME=tmp):
+            running = Path(tmp) / 'kettyl/running'
+            running.parent.mkdir(mode=0o700)
+            running.mkdir(mode=0o700)
+            with subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read()', 'kettyl'],
+                                  stdin=subprocess.PIPE) as other:
+                pid = other.pid
+                stale = running / f'{pid}.json'
+                stale.write_text(json.dumps(dict(id=pid, identity='old process', state='paused', name='Tea',
+                                                 updated_at=0, started_at='0', remaining_seconds=1)))
+                with patch.object(kettyl.os, 'kill') as kill:
+                    with self.assertRaisesRegex(ValueError, 'no matching timer'):
+                        kettyl.manage('stop', [str(pid)])
+                    kill.assert_not_called()
+                self.assertFalse(stale.exists())
 
 
 class TerminalLabelTests(unittest.TestCase):
@@ -614,6 +687,11 @@ class WebhookTests(unittest.TestCase):
                 self.read_settings(text)
             self.assertNotIn('s3cret', str(caught.exception))
 
+    def test_config_syntax_error_does_not_echo_secret_line(self):
+        with self.assertRaisesRegex(ValueError, 'invalid config syntax') as caught:
+            self.read_settings(f'url = {SECRET}\n[webhook:ha]\n')
+        self.assertNotIn(SECRET, str(caught.exception))
+
     def run_main(self, config, *argv):
         with ExitStack() as stack:
             root = stack.enter_context(TemporaryDirectory())
@@ -666,13 +744,54 @@ class WebhookTests(unittest.TestCase):
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0))
             port = sock.getsockname()[1]
-        url = f'http://127.0.0.1:{port}/api/webhook/s3cret-id'
-        stderr, history = self.run_main(f'[webhook:down]\nurl = {url}\n', '0')
+            url = f'http://127.0.0.1:{port}/api/webhook/s3cret-id'
+            stderr, history = self.run_main(f'[webhook:down]\nurl = {url}\n', '0')
         self.assertEqual([record['status'] for record in history], ['completed'])
         self.assertEqual(len(stderr.splitlines()), 1)
         self.assertTrue(stderr.startswith('kettyl: webhook down failed'))
         self.assertNotIn('s3cret', stderr)
         self.assertNotIn(str(port), stderr)
+
+    def test_webhook_network_errors_have_accurate_safe_reasons(self):
+        from urllib.error import URLError
+
+        tls = ssl.SSLError(ssl.SSL_ERROR_SSL, SECRET)
+        tls.reason = 'WRONG_VERSION_NUMBER'
+        errors = {
+            'dns': (socket.gaierror(socket.EAI_NONAME, SECRET), 'DNS name not found'),
+            'tls': (tls, 'TLS error: wrong version number'),
+            'cert': (ssl.SSLCertVerificationError(ssl.SSL_ERROR_SSL, SECRET), 'TLS certificate verification failed'),
+            'timeout': (TimeoutError(SECRET), 'request timed out'),
+        }
+
+        def fail(request, **kwargs):
+            raise URLError(errors[request.full_url.rsplit('=', 1)[1]][0])
+
+        config = ''.join(f'[webhook:{name}]\nurl = {SECRET}?hook={name}\n' for name in errors)
+        with patch('urllib.request.urlopen', side_effect=fail):
+            stderr, _ = self.run_main(config, '0')
+        self.assertEqual(len(stderr.splitlines()), len(errors))
+        for name, (_, reason) in errors.items():
+            self.assertIn(f'webhook {name} failed (further failures not reported): {reason}', stderr)
+        self.assertNotIn(SECRET, stderr)
+
+    def test_webhook_error_with_url_does_not_leak_or_stop_delivery(self):
+        from urllib.error import URLError
+        from urllib.request import urlopen
+
+        for error in (ValueError(SECRET), URLError(SECRET)):
+            with self.subTest(error=type(error)), receiver() as (base, posts):
+                def deliver(request, *args, **kwargs):
+                    if request.full_url == SECRET:
+                        raise error
+                    return urlopen(request, *args, **kwargs)
+
+                with patch('urllib.request.urlopen', side_effect=deliver):
+                    stderr, _ = self.run_main(f'[webhook:bad]\nurl = {SECRET}\n'
+                                              f'[webhook:good]\nurl = {base}/good\n', '0')
+                self.assertEqual([body['event'] for _, _, body in posts], ['started', 'completed'])
+                self.assertEqual(stderr.count('webhook bad failed'), 1)
+                self.assertNotIn(SECRET, stderr)
 
     def run_scripted(self, events, **options):
         with ExitStack() as stack, receiver() as (base, posts):
