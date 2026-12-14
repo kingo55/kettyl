@@ -6,16 +6,37 @@ kettyl is a foreground focus timer for macOS and Linux. Start a session in a ter
 
 ## Install and start
 
-You need Python 3.8 or later. Clone the repository and run the installer:
+**With Homebrew** (includes Python):
+
+```sh
+brew install kingo55/tap/kettyl
+```
+
+**With the release installer** (requires Python 3.8 or later):
+
+```sh
+curl -fsSL https://github.com/kingo55/kettyl/releases/latest/download/install.sh | sh
+```
+
+The installer verifies the download against the release’s SHA-256 checksums. To install a specific version, use that release’s installer and set `KETTYL_VERSION`:
+
+```sh
+curl -fsSL https://github.com/kingo55/kettyl/releases/download/v0.1.0/install.sh | KETTYL_VERSION=0.1.0 sh
+```
+
+**From a checkout** (requires Python 3.8 or later):
 
 ```sh
 git clone https://github.com/kingo55/kettyl.git
 cd kettyl
 ./install.sh
-kettyl 15m "Review PR"
 ```
 
-The installer creates `~/.local/bin` if needed and copies `kettyl` there. No `sudo` is needed, and it doesn’t change your shell settings. If it prints a `PATH` hint, run the suggested `export` before starting the timer. Prefer not to install? Run `./kettyl 15m "Review PR"` directly from the checkout.
+The installer puts `kettyl` in `~/.local/bin`. No `sudo` is needed, and it doesn’t change your shell settings. If it prints a `PATH` hint, run the suggested `export` before starting the timer. Prefer not to install? Run `./kettyl 15m "Review PR"` directly from the checkout.
+
+**To upgrade**, run `brew upgrade kettyl`, rerun the latest release installer, or update your checkout and rerun `./install.sh`, depending on how you installed it.
+
+Start a timer with `kettyl 15m "Review PR"`.
 
 The terminal prints the estimated finish time and counts down. Leave it running. On macOS, the menu bar shows the time remaining and a color dot. Each new timer starts with a random swatch; colors can repeat. Hover for the session name and finish time, or click for time left and time elapsed in the current countdown.
 
@@ -153,7 +174,7 @@ Home Assistant answers `200` even for an unknown webhook id, so kettyl can’t d
 
 ## Uninstall
 
-Stop the timer, then run `rm "$HOME/.local/bin/kettyl"` to remove the installed command. If you ran it directly from the checkout, there’s no separate command to uninstall.
+Stop the timer, then run `brew uninstall kettyl` if you installed it with Homebrew, or `rm "$HOME/.local/bin/kettyl"` if you used the installer. If you ran it directly from the checkout, there’s no separate command to uninstall.
 
 **Optional local cleanup:** remove `~/Library/Application Support/kettyl` to discard the macOS helper. Delete the config file only if you want to reset your preferences, and the history file only if you want to erase your saved sessions. Removing the executable alone leaves these files intact.
 
@@ -162,6 +183,10 @@ Stop the timer, then run `rm "$HOME/.local/bin/kettyl"` to remove the installed 
 From the repository root, run `./kettyl 5s "Test session"` to try the countdown, then `python3 -m unittest -v test_kettyl` to run the regression tests. No installation is needed.
 
 For notification bugs, include your OS and Python versions, the command and relevant timer settings (replace private labels), and any terminal warning. Say whether completion and reminders appeared in Terminal, whether a banner or sound arrived, and whether `./kettyl 0 --no-menu` behaved differently. On macOS, include kettyl’s notification permission and Focus status; on Linux, note your desktop environment and whether `notify-send` works separately.
+
+### Releasing
+
+Bump `__version__` in `kettyl`, move the Unreleased changes into a new version section in `CHANGELOG.md`, and set that section’s date on the day you tag it. Commit the changes, then run `git tag vX.Y.Z` and `git push origin vX.Y.Z` with the matching version. GitHub Actions runs the tests and publishes the release. Set the optional `HOMEBREW_TAP_TOKEN` repository secret with Contents write access to `kingo55/homebrew-tap` to update the Homebrew formula automatically.
 
 ## License
 
