@@ -36,6 +36,14 @@ def advance(clock):
     return wait
 
 
+class CliTests(unittest.TestCase):
+    def test_version_matches_module(self):
+        for command in ([], ['status']):
+            with self.subTest(command=command):
+                output = subprocess.check_output([sys.executable, kettyl.__file__, *command, '--version'], text=True)
+                self.assertEqual(output, f'kettyl {kettyl.__version__}\n')
+
+
 class LinuxNotificationTests(unittest.TestCase):
     def test_foreground_notification_and_fallback(self):
         name = '--help <b>Tea & coffee</b> "茶" 👩‍💻\nSecond line'

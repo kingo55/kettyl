@@ -26,6 +26,8 @@ import random
 import time
 
 
+__version__ = '0.1.0'
+
 DEFAULTS = {'seconds': '1500', 'sound': 'yes', 'countdown_ticks': '5', 'heads_up_seconds': '0', 'reminders': '2',
             'interval': '30', 'log_sessions': 'yes'}
 EVENTS = ('started', 'paused', 'resumed', 'extended', 'restarted', 'renamed', 'completed', 'cancelled')
@@ -1220,6 +1222,7 @@ def manage(command, argv):
         'pause': 'Pause a running timer',
         'resume': 'Resume a paused timer',
         'stop': 'End a running timer; it is recorded like Ctrl-C'}[command])
+    cli.add_argument('--version', action='version', version=f'kettyl {__version__}')
     cli.add_argument('timer', nargs='?', help='timer id, or the start of its session label')
     if command == 'status':
         cli.add_argument('--json', action='store_true', help='print one JSON object per timer')
@@ -1313,6 +1316,7 @@ def main():
     cli.add_argument('seconds', metavar='duration', type=duration, nargs='?',
                      help='override configured duration, e.g. 90, 30s, 5m, or 1h')
     cli.add_argument('name', nargs='?', help='session label, e.g. "Review PR"')
+    cli.add_argument('--version', action='version', version=f'kettyl {__version__}')
     cli.add_argument('--no-menu', action='store_true', help='disable the menu bar or panel timer')
     cli.add_argument('--detach', action='store_true',
                      help='run in the background and return; manage it with the other commands')
