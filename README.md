@@ -4,6 +4,10 @@
 
 kettyl is a foreground focus timer for macOS and Linux. Start a session in a terminal and get notified when time is up. The optional menu bar or panel kettle shows progress and lets you control the session.
 
+In this demo, an [agent](#working-with-agents) starts a 15-second timer, which is then paused, resumed and dismissed from the menu bar kettle:
+
+![Demo: an agent runs kettyl --detach 15s Demo. The kettle counts down in the macOS menu bar, the timer is paused and resumed from the kettle’s menu, reaches Done and is dismissed.](assets/kettyl-demo.gif)
+
 ## Install and start
 
 **With Homebrew** (includes Python):
