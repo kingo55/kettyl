@@ -5,6 +5,17 @@ All notable changes to kettyl are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `kettyl start` launches a background timer. Running `kettyl` without a command still keeps the timer in the foreground.
+- `--json` for detached startup, pause, resume and stop. Startup reports the timer ID and whether controls are available.
+
+### Fixed
+
+- Numeric timer IDs no longer fall back to matching a different timer's label. Empty selectors are rejected.
+- Desktop notification commands time out instead of blocking indefinitely. macOS sound cues no longer inherit terminal streams.
+- Unexpected timer errors preserve session history and send cancellation events for unfinished sessions.
+
 ## [0.1.0] - 2026-12-15
 
 ### Added

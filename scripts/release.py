@@ -3,12 +3,11 @@
 
 import argparse
 import hashlib
-from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
-
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -27,7 +26,7 @@ def prepare(version):
     if not section or not section[1].strip():
         sys.exit(f'No release notes for {version} in CHANGELOG.md.')
     dist = Path('dist')
-    dist.mkdir()
+    dist.mkdir(exist_ok=True)
     with (dist / 'SHA256SUMS').open('w', encoding='ascii') as sums:
         for asset in ('kettyl', 'install.sh'):
             path = dist / asset

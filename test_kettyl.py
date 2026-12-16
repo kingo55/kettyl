@@ -6,22 +6,21 @@ import json
 import os
 import re
 import signal
-import subprocess
-import sys
 import socket
 import ssl
+import subprocess
+import sys
 import time
 import unittest
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from threading import Thread
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Thread
 from unittest.mock import Mock, patch
-
 
 loader = SourceFileLoader('kettyl', str(Path(__file__).with_name('kettyl')))
 kettyl = module_from_spec(spec_from_loader(loader.name, loader))
@@ -36,9 +35,30 @@ def advance(clock):
     return wait
 
 
+def schedule_menu(stack, clock, menu, events, before=None):
+    # Consume timed menu actions in place; the test can inspect any remaining events.
+    def wait(_readers, _writers, _errors, delay):
+        wake = float('inf') if delay is None else clock.return_value + delay
+        if events and events[0][0] <= wake:
+            clock.return_value, action = events.pop(0)
+            if before:
+                before(clock.return_value)
+            if isinstance(action, Exception):
+                menu.actions.side_effect = action
+            else:
+                menu.actions.return_value = [action]
+            return [menu.process.stdout], [], []
+        if delay is None:
+            raise AssertionError('paused session has no further actions')
+        clock.return_value = wake
+        return [], [], []
+
+    stack.enter_context(patch.object(kettyl.select, 'select', side_effect=wait))
+
+
 class CliTests(unittest.TestCase):
     def test_version_matches_module(self):
-        for command in ([], ['status']):
+        for command in ([], ['start'], ['status']):
             with self.subTest(command=command):
                 output = subprocess.check_output([sys.executable, kettyl.__file__, *command, '--version'], text=True)
                 self.assertEqual(output, f'kettyl {kettyl.__version__}\n')
@@ -145,14 +165,14 @@ class LinuxMenuTests(unittest.TestCase):
             with kettyl.menu_status(False) as menu:
                 self.assertIsNone(menu)
             start.assert_not_called()
-            with patch.dict(os.environ, DBUS_SESSION_BUS_ADDRESS='', XDG_RUNTIME_DIR=''):
-                with kettyl.menu_status(True) as menu:
-                    self.assertIsNone(menu)
+            with patch.dict(os.environ, DBUS_SESSION_BUS_ADDRESS='', XDG_RUNTIME_DIR=''), \
+                    kettyl.menu_status(True) as menu:
+                self.assertIsNone(menu)
             start.assert_not_called()
             self.assertEqual(stderr.getvalue(), '')
-            with patch.dict(os.environ, DBUS_SESSION_BUS_ADDRESS='', XDG_RUNTIME_DIR='/run/user/1'):
-                with kettyl.menu_status(True, 'teal') as menu:
-                    self.assertFalse(menu.visible)
+            with patch.dict(os.environ, DBUS_SESSION_BUS_ADDRESS='', XDG_RUNTIME_DIR='/run/user/1'), \
+                    kettyl.menu_status(True, 'teal') as menu:
+                self.assertFalse(menu.visible)
             self.assertEqual(start.call_args.args[0][1:],
                              [str(Path(kettyl.__file__).resolve()), '--linux-menu-helper', 'teal'])
             start.return_value.terminate.assert_called_once_with()
@@ -238,7 +258,8 @@ class LinuxMenuTests(unittest.TestCase):
                 return [], [], []
 
             stack.enter_context(patch.object(kettyl.select, 'select', side_effect=wait))
-            kettyl.run_session('Tea', 0, seconds, 'Tea', False, reminders, 5, True, menu)
+            cfg = kettyl.Settings(seconds=seconds, sound=False, reminders=reminders, interval=5)
+            kettyl.run_session('Tea', 0, cfg, 'Tea', menu)
             self.assertIsNone(event)
             self.assertEqual(sum(call.args == ('Tea complete.', False) for call in notify.call_args_list),
                              completions)
@@ -319,49 +340,62 @@ class LinuxMenuTests(unittest.TestCase):
                     self.assertEqual(stdout.count('00:03 remaining'), 1)
 
 
+@unittest.skipUnless(sys.platform == 'darwin', 'requires macOS script tools')
+class MacHelperTests(unittest.TestCase):
+    def test_compile_menu_and_build_signed_notifier(self):
+        with TemporaryDirectory() as tmp, patch.object(Path, 'home', return_value=Path(tmp)):
+            menu = Path(tmp) / 'menu.scpt'
+            subprocess.run(['osacompile', '-l', 'JavaScript', '-o', menu, '-e', kettyl.MENU_SCRIPT],
+                           check=True, timeout=10)
+            self.assertGreater(menu.stat().st_size, 0)
+            app = kettyl.notification_app(time.monotonic() + kettyl.NOTIFICATION_TIMEOUT)
+            subprocess.run(['codesign', '--verify', app], check=True, timeout=5)
+
+
 class NotificationFailureTests(unittest.TestCase):
+    def test_hung_notification_process_is_terminated(self):
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, PATH=tmp), \
+                patch.object(kettyl.sys, 'platform', 'linux'), patch.object(kettyl, 'NOTIFICATION_TIMEOUT', 0.1):
+            helper = Path(tmp) / 'notify-send'
+            helper.write_text('#!/bin/sh\nexec /bin/sleep 3\n')
+            helper.chmod(0o700)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                kettyl.desktop_notify('Tea complete.', False)
+
     def test_failure_keeps_terminal_reminder_and_menu_session(self):
-        for fail_setup in (True, False):
-            with self.subTest(fail_setup=fail_setup), ExitStack() as stack:
+        for failure in ('setup', 'delivery', 'timeout'):
+            with self.subTest(failure=failure), ExitStack() as stack:
                 stdout = stack.enter_context(redirect_stdout(io.StringIO()))
                 stderr = stack.enter_context(redirect_stderr(io.StringIO()))
                 stack.enter_context(patch.object(kettyl.sys, 'stdin', io.StringIO()))
                 stack.enter_context(patch.object(kettyl.sys, 'platform', 'darwin'))
                 setup = stack.enter_context(patch.object(kettyl, 'notification_app', return_value='kettyl.app'))
                 deliver = stack.enter_context(patch.object(kettyl.subprocess, 'run'))
-                if fail_setup:
+                if failure == 'setup':
                     setup.side_effect = OSError('cannot create helper')
+                elif failure == 'timeout':
+                    deliver.side_effect = subprocess.TimeoutExpired(['open', 'private label'], 5)
                 else:
                     deliver.side_effect = subprocess.CalledProcessError(1, 'open')
                 log = stack.enter_context(patch.object(kettyl, 'log_session'))
                 clock = stack.enter_context(patch.object(kettyl.time, 'monotonic', return_value=0))
                 menu = Mock(active=True)
                 # Extend after the first reminder; dismiss just after the extension finishes.
-                events = iter([(2, 'extend5'), (304, 'end')])
-                event = next(events)
+                events = [(2, {'action': 'extend5'}), (304, {'action': 'end'})]
+                schedule_menu(stack, clock, menu, events)
+                cfg = kettyl.Settings(seconds=0, sound=False, reminders=1, interval=1)
+                kettyl.run_session('Tea', 0, cfg, 'Tea', menu)
 
-                def wait(readers, writers, errors, delay):
-                    nonlocal event
-                    wake = clock.return_value + delay
-                    if event and event[0] <= wake:
-                        clock.return_value, action = event
-                        menu.actions.return_value = [{'action': action}]
-                        event = next(events, None)
-                        return [menu.process.stdout], [], []
-                    clock.return_value = wake
-                    return [], [], []
-
-                stack.enter_context(patch.object(kettyl.select, 'select', side_effect=wait))
-                kettyl.run_session('Tea', 0, 0, 'Tea', False, 1, 1, True, menu)
-
-                setup.assert_called_once_with()
-                self.assertEqual(deliver.call_count, 0 if fail_setup else 1)
+                self.assertEqual(deliver.call_count, 0 if failure == 'setup' else 1)
+                if failure == 'timeout':
+                    self.assertIn('timed out', stderr.getvalue())
+                    self.assertNotIn('private label', stderr.getvalue())
                 self.assertEqual(stderr.getvalue().count('desktop notifications disabled'), 1)
                 self.assertEqual(stdout.getvalue().splitlines(),
                                  ['Tea complete.', 'Reminder 1/1: Tea complete.', 'Tea complete.',
                                   'Reminder 1/1: Tea complete.'])
                 self.assertEqual([call.args[1] for call in menu.publish.call_args_list], [0, None, 302, None])
-                self.assertIsNone(event)
+                self.assertFalse(events)
                 log.assert_called_once()
                 self.assertEqual(log.call_args.args[3:], (0, 300, 'completed'))
 
@@ -382,23 +416,10 @@ class CountdownCueTests(unittest.TestCase):
                 events = []
                 if pause:
                     events = [(pause[0], {'action': 'pause'}), (pause[1], {'action': 'resume'})]
-                events = iter(events + [(200, {'action': 'end'})])
-                event = next(events)
-
-                def wait(readers, writers, errors, delay):
-                    nonlocal event
-                    wake = float('inf') if delay is None else clock.return_value + delay
-                    if event[0] <= wake:
-                        clock.return_value, action = event
-                        menu.actions.return_value = [action]
-                        event = next(events, None)
-                        return [menu.process.stdout], [], []
-                    clock.return_value = wake
-                    return [], [], []
-
-                stack.enter_context(patch.object(kettyl.select, 'select', side_effect=wait))
-                kettyl.run_session('Tea', 0, seconds, 'Tea', True, 0, 5, False, menu,
-                                   countdown_ticks=3, heads_up=15)
+                schedule_menu(stack, clock, menu, events)
+                cfg = kettyl.Settings(seconds=seconds, reminders=0, log_sessions=False,
+                                      countdown_ticks=3, heads_up_seconds=15)
+                kettyl.run_session('Tea', 0, cfg, 'Tea', menu)
                 self.assertEqual(heads_up.call_count, expected)
                 self.assertEqual(cue.call_count, 3)
 
@@ -423,28 +444,19 @@ class PauseTests(unittest.TestCase):
                     events.extend([(50, {'action': 'extend5'}), (75, {'action': 'label', 'name': 'Coffee'})])
                 if resume:
                     events.append((100, {'action': 'resume'}))
-                events = iter(events + [(104 + extension if resume else 100, {'action': 'end'})])
-                event = next(events)
+                events.append((104 + extension if resume else 100, {'action': 'end'}))
 
-                def wait(readers, writers, errors, delay):
-                    nonlocal event
-                    wake = float('inf') if delay is None else clock.return_value + delay
-                    if event[0] <= wake:
-                        clock.return_value, action = event
-                        if event[0] == 100:
-                            notify.assert_not_called()
-                            self.assertEqual(cue.call_count, 2)
-                            self.assertFalse(history.exists())
-                        menu.actions.return_value = [action]
-                        event = next(events, None)
-                        return [menu.process.stdout], [], []
-                    clock.return_value = wake
-                    return [], [], []
+                def check_break(now, notify=notify, cue=cue, history=history):
+                    if now == 100:
+                        notify.assert_not_called()
+                        self.assertEqual(cue.call_count, 2)
+                        self.assertFalse(history.exists())
 
-                stack.enter_context(patch.object(kettyl.select, 'select', side_effect=wait))
-                kettyl.run_session('Tea', 0, 10, 'Tea', True, 1, 5, True, menu)
+                schedule_menu(stack, clock, menu, events, check_break)
+                cfg = kettyl.Settings(seconds=10, reminders=1, interval=5)
+                kettyl.run_session('Tea', 0, cfg, 'Tea', menu)
 
-                self.assertIsNone(event)
+                self.assertFalse(events)
                 self.assertEqual(menu.publish.call_args_list[1].args[2:], ('Tea — Paused · 00:04 left', 10, 3.5))
                 if extend:
                     self.assertEqual(menu.publish.call_args_list[2].args[3:], (310, 303.5))
@@ -463,6 +475,29 @@ class PauseTests(unittest.TestCase):
 
 
 class TerminationTests(unittest.TestCase):
+    def test_helper_error_preserves_history_and_propagates(self):
+        for state, elapsed in (('running', 2), ('paused', 1), ('completed', 3)):
+            with self.subTest(state=state), ExitStack() as stack:
+                root = Path(stack.enter_context(TemporaryDirectory()))
+                stack.enter_context(patch.dict(os.environ, XDG_STATE_HOME=str(root)))
+                stack.enter_context(patch.object(kettyl.sys, 'stdin', io.StringIO()))
+                stack.enter_context(redirect_stdout(io.StringIO()))
+                stack.enter_context(patch.object(kettyl, 'desktop_notify'))
+                clock = stack.enter_context(patch.object(kettyl.time, 'monotonic', return_value=0))
+                menu = Mock(active=True, visible=True)
+                hooks = Mock()
+                failure = json.JSONDecodeError('malformed helper message', '', 0)
+                events = [(1, {'action': 'pause'})] if state == 'paused' else []
+                events.append((4 if state == 'completed' else 2, failure))
+                schedule_menu(stack, clock, menu, events)
+                with self.assertRaises(json.JSONDecodeError):
+                    kettyl.run_session('Tea', 0, kettyl.Settings(seconds=3, sound=False), 'Tea', menu, hooks=hooks)
+                record = json.loads((root / 'kettyl/sessions.jsonl').read_text())
+                result = 'completed' if state == 'completed' else 'cancelled'
+                self.assertEqual((record['status'], record['elapsed_seconds']), (result, elapsed))
+                event, payload = hooks.emit.call_args.args
+                self.assertEqual((event, payload['state'], payload['elapsed_seconds']), (result, result, elapsed))
+
     def test_sigterm_and_sighup_log_a_cancelled_session(self):
         for signum in (signal.SIGTERM, signal.SIGHUP):
             with self.subTest(signum=signum), TemporaryDirectory() as tmp:
@@ -495,7 +530,7 @@ class DetachTests(unittest.TestCase):
             def run(*args):
                 env = dict(os.environ, XDG_STATE_HOME=tmp, XDG_CONFIG_HOME=tmp)
                 return subprocess.run([sys.executable, kettyl.__file__, *args], env=env, timeout=30,
-                                      stdin=subprocess.DEVNULL, capture_output=True, text=True)
+                                      stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
 
             def status():
                 return [json.loads(line) for line in run('status', '--json').stdout.splitlines()]
@@ -503,9 +538,9 @@ class DetachTests(unittest.TestCase):
             pids = []
             try:
                 self.assertEqual(run('status').returncode, 1)
-                for name in ('#7 Review', None):
-                    name = str(pids[0]) + ' Other' if name is None else name
-                    started = run('--detach', '--no-menu', '60', name)
+                for command in ('--detach', 'start'):
+                    name = f'{pids[0]} Other' if pids else '#7 Review'
+                    started = run(command, '--no-menu', '60', name)
                     self.assertEqual(started.returncode, 0, started.stderr)
                     pids.append(int(re.match(rf'Started timer (\d+): {name} — finishes at ', started.stdout)[1]))
                 first, second = status()
@@ -520,8 +555,9 @@ class DetachTests(unittest.TestCase):
                 left = status()[0]['remaining_seconds']
                 self.assertEqual(run('pause', '#7').returncode, 1)
                 time.sleep(0.2)
-                self.assertEqual([(r['state'], r['remaining_seconds']) for r in status()][0], ('paused', left))
-                self.assertEqual(status()[1]['state'], 'running')
+                first, second = status()
+                self.assertEqual((first['state'], first['remaining_seconds']), ('paused', left))
+                self.assertEqual(second['state'], 'running')
                 self.assertIn(f'{pids[0]}  running  ', run('resume', str(pids[0])).stdout)
                 self.assertEqual(run('resume', '#7').returncode, 1)
 
@@ -529,10 +565,14 @@ class DetachTests(unittest.TestCase):
                 self.assertEqual(ambiguous.returncode, 1)
                 first_pid, second_pid = pids
                 self.assertIn(f'{first_pid} (#7 Review), {second_pid} ({name})', ambiguous.stderr)
+                self.assertEqual(run('stop', '').returncode, 2)
                 self.assertEqual(run('stop', '#7').returncode, 0)
                 pids.remove(first_pid)
+                self.assertEqual(run('stop', str(first_pid)).returncode, 1)
                 self.assertEqual([r['id'] for r in status()], [second_pid])
-                self.assertEqual(run('stop', str(second_pid)).returncode, 0)
+                stopped = run('stop', str(second_pid), '--json')
+                self.assertEqual(stopped.returncode, 0, stopped.stderr)
+                self.assertEqual(json.loads(stopped.stdout), {'id': second_pid, 'name': name, 'stopped': True})
                 pids.remove(second_pid)
                 self.assertEqual(run('status').returncode, 1)
                 self.assertEqual(run('stop').returncode, 1)
@@ -551,6 +591,35 @@ class DetachTests(unittest.TestCase):
                 for pid in pids:
                     run('stop', str(pid))
 
+    def test_json_control_round_trip(self):
+        with TemporaryDirectory() as tmp:
+            env = dict(os.environ, XDG_STATE_HOME=tmp, XDG_CONFIG_HOME=tmp)
+
+            def run(*args):
+                return subprocess.run([sys.executable, kettyl.__file__, *args], env=env, timeout=15,
+                                      stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+
+            self.assertEqual(run('--json', '60').returncode, 2)
+            name = 'Review "Tea"\n茶'
+            start = run('start', '--no-menu', '1m', name, '--json')
+            self.assertEqual(start.returncode, 0, start.stderr)
+            try:
+                receipt = json.loads(start.stdout)
+                pid = receipt['id']
+                self.assertEqual(receipt, {'id': pid, 'name': name, 'planned_seconds': 60, 'controls_available': True})
+                for action, state in (('pause', 'paused'), ('resume', 'running')):
+                    result = run(action, '--json', str(pid))
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    snapshot = json.loads(result.stdout)
+                    self.assertEqual((snapshot['id'], snapshot['name'], snapshot['state']), (pid, name, state))
+                    self.assertEqual(snapshot.keys(), json.loads(run('status', '--json', str(pid)).stdout).keys())
+                    self.assertNotIn('identity', snapshot)
+                    self.assertNotIn('updated_at', snapshot)
+                error = run('resume', '--json', str(pid))
+                self.assertEqual((error.returncode, error.stdout), (1, ''))
+            finally:
+                run('stop')
+
     def test_detach_fails_if_timer_cannot_register(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp) / 'kettyl'
@@ -558,11 +627,11 @@ class DetachTests(unittest.TestCase):
             (root / 'running').touch()
             command = [sys.executable, kettyl.__file__]
             env = dict(os.environ, XDG_STATE_HOME=tmp, XDG_CONFIG_HOME=tmp)
-            result = subprocess.run([*command, '--detach', '--no-menu', '60'], env=env,
+            result = subprocess.run([*command, '--detach', '--no-menu', '60'], env=env, check=False,
                                     stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
             started = re.match(r'Started timer (\d+):', result.stdout)
             if started:
-                subprocess.run([*command, 'stop', started[1]], env=env,
+                subprocess.run([*command, 'stop', started[1]], env=env, check=False,
                                stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn('detached timer failed to start', result.stderr)
@@ -574,12 +643,13 @@ class DetachTests(unittest.TestCase):
             ps = root / 'ps'
             ps.write_text('#!/bin/sh\necho "ps: unsupported option" >&2\nexit 1\n')
             ps.chmod(0o700)
-            result = subprocess.run([sys.executable, kettyl.__file__, '--detach', '--no-menu', '60', 'Tea'],
+            result = subprocess.run([sys.executable, kettyl.__file__, '--detach', '--json', '--no-menu', '60', 'Tea'],
                                     env=dict(os.environ, XDG_STATE_HOME=tmp, XDG_CONFIG_HOME=tmp, PATH=tmp),
-                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5, check=False)
             self.assertEqual(result.returncode, 0, result.stderr)
-            pid = int(re.match(r'Started timer (\d+):', result.stdout)[1])
-            os.kill(pid, signal.SIGTERM)
+            receipt = json.loads(result.stdout)
+            os.kill(receipt['id'], signal.SIGTERM)
+            self.assertFalse(receipt['controls_available'])
             self.assertIn('status and timer controls unavailable', result.stderr)
             history = root / 'kettyl/sessions.jsonl'
             deadline = time.monotonic() + 5
@@ -601,8 +671,8 @@ class DetachTests(unittest.TestCase):
                                   stdin=subprocess.PIPE) as other:
                 pid = other.pid
                 stale = running / f'{pid}.json'
-                stale.write_text(json.dumps(dict(id=pid, identity='old process', state='paused', name='Tea',
-                                                 updated_at=0, started_at='0', remaining_seconds=1)))
+                stale.write_text(json.dumps({'id': pid, 'identity': 'old process', 'state': 'paused', 'name': 'Tea',
+                                             'updated_at': 0, 'started_at': '0', 'remaining_seconds': 1}))
                 with patch.object(kettyl.os, 'kill') as kill:
                     with self.assertRaisesRegex(ValueError, 'no matching timer'):
                         kettyl.manage('stop', [str(pid)])
@@ -619,7 +689,8 @@ class TerminalLabelTests(unittest.TestCase):
             stack.enter_context(patch.dict(kettyl.os.environ, XDG_STATE_HOME=root))
             stack.enter_context(patch.object(kettyl.sys, 'argv', ['kettyl', '--no-menu', '0', name]))
             stack.enter_context(patch.object(kettyl.sys, 'stdin', io.StringIO()))
-            stack.enter_context(patch.object(kettyl, 'settings', return_value=(0, False, 5, 0, 1, 1, True, [])))
+            cfg = kettyl.Settings(seconds=0, sound=False, reminders=1, interval=1)
+            stack.enter_context(patch.object(kettyl, 'settings', return_value=cfg))
             desktop = stack.enter_context(patch.object(kettyl, 'desktop_notify', side_effect=OSError(name)))
             clock = stack.enter_context(patch.object(kettyl.time, 'monotonic', return_value=0))
             stack.enter_context(patch.object(kettyl.select, 'select', side_effect=advance(clock)))
@@ -675,15 +746,15 @@ class WebhookTests(unittest.TestCase):
                 return kettyl.settings()
 
     def test_config_sections(self):
-        *_, hooks = self.read_settings(f'[timer]\nseconds = 5\n[webhook:home-assistant]\nurl = {SECRET}\n'
-                                       '[webhook:b]\nurl = http://localhost:8123/x?y=1\nevents = started , completed\n')
-        self.assertEqual(hooks, [('home-assistant', SECRET, frozenset(kettyl.EVENTS)),
-                                 ('b', 'http://localhost:8123/x?y=1', frozenset({'started', 'completed'}))])
-        self.assertEqual(self.read_settings('')[-1], [])
+        cfg = self.read_settings(f'[timer]\nseconds = 5\n[webhook:home-assistant]\nurl = {SECRET}\n'
+                                 '[webhook:b]\nurl = http://localhost:8123/x?y=1\nevents = started , completed\n')
+        self.assertEqual(cfg.hooks, (('home-assistant', SECRET, frozenset(kettyl.EVENTS)),
+                                     ('b', 'http://localhost:8123/x?y=1', frozenset({'started', 'completed'}))))
+        self.assertEqual(self.read_settings('').hooks, ())
 
     def test_invalid_config_is_rejected_without_echoing_url(self):
         for body in (f'url = {SECRET}\nsound = no', f'url = ftp://example.org/{SECRET[8:]}',
-                     f'url = {SECRET}\nevents = started, paused2', f'events = started', f'url = {SECRET} x',
+                     f'url = {SECRET}\nevents = started, paused2', 'events = started', f'url = {SECRET} x',
                      f'url = {SECRET}\nevents ='):
             with self.subTest(body=body), self.assertRaises(ValueError) as caught:
                 self.read_settings(f'[webhook:ha]\n{body}\n')
@@ -789,7 +860,7 @@ class WebhookTests(unittest.TestCase):
 
         for error in (ValueError(SECRET), URLError(SECRET)):
             with self.subTest(error=type(error)), receiver() as (base, posts):
-                def deliver(request, *args, **kwargs):
+                def deliver(request, *args, error=error, **kwargs):
                     if request.full_url == SECRET:
                         raise error
                     return urlopen(request, *args, **kwargs)
@@ -807,27 +878,14 @@ class WebhookTests(unittest.TestCase):
             stack.enter_context(patch.object(kettyl.sys, 'stdin', io.StringIO()))
             clock = stack.enter_context(patch.object(kettyl.time, 'monotonic', return_value=0))
             menu = Mock(active=True)
-            events = iter(events)
-            event = next(events)
-
-            def wait(readers, writers, errors, delay):
-                nonlocal event
-                wake = float('inf') if delay is None else clock.return_value + delay
-                if event[0] <= wake:
-                    clock.return_value, action = event
-                    menu.actions.return_value = [action]
-                    event = next(events, None)
-                    return [menu.process.stdout], [], []
-                clock.return_value = wake
-                return [], [], []
-
-            stack.enter_context(patch.object(kettyl.select, 'select', side_effect=wait))
+            schedule_menu(stack, clock, menu, events)
             hooks = kettyl.Webhooks([('ha', base + '/x', frozenset(kettyl.EVENTS))])
             try:
-                kettyl.run_session('Tea', 0, 10, 'Tea', False, 0, 1, False, menu, hooks=hooks, **options)
+                cfg = kettyl.Settings(seconds=10, sound=False, reminders=0, log_sessions=False)
+                kettyl.run_session('Tea', 0, cfg, 'Tea', menu, hooks=hooks, **options)
             finally:
                 hooks.close()
-        self.assertIsNone(event)
+        self.assertFalse(events)
         return [body for _, _, body in posts]
 
     def test_menu_end_delivers_cancelled_with_partial_elapsed(self):
@@ -852,9 +910,9 @@ class WebhookTests(unittest.TestCase):
         self.assertEqual(self.run_scripted([(1, {'action': 'end'})])[0]['color'], kettyl.COLORS[0])
         names = re.findall(r"\['(\w+)', \$\.NSColor\.system\w+Color\]", kettyl.MENU_SCRIPT)
         self.assertEqual([name.lower() for name in names], list(kettyl.COLORS))
-        with patch.object(kettyl.sys, 'platform', 'darwin'), patch.object(kettyl.subprocess, 'Popen') as start:
-            with kettyl.menu_status(True, 'pink'):
-                pass
+        with patch.object(kettyl.sys, 'platform', 'darwin'), patch.object(kettyl.subprocess, 'Popen') as start, \
+                kettyl.menu_status(True, 'pink'):
+            pass
         self.assertEqual(start.call_args.args[0][-2:], [str(os.getpid()), '4'])
 
     def test_no_thread_without_subscribed_hooks(self):

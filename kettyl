@@ -1,18 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2026 Robert Kingston
-from contextlib import contextmanager
 import argparse
 import configparser
 import hashlib
 import json
 import math
-from datetime import datetime, timezone
-from functools import lru_cache
-from html import escape
-import plistlib
 import os
-from pathlib import Path
+import plistlib
+import random
 import re
 import select
 import shutil
@@ -20,16 +16,31 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from functools import lru_cache
+from html import escape
+from pathlib import Path
 from queue import SimpleQueue
 from threading import Thread
-import random
-import time
-
+from typing import NamedTuple
 
 __version__ = '0.1.0'
 
-DEFAULTS = {'seconds': '1500', 'sound': 'yes', 'countdown_ticks': '5', 'heads_up_seconds': '0', 'reminders': '2',
-            'interval': '30', 'log_sessions': 'yes'}
+
+class Settings(NamedTuple):
+    seconds: int = 1500
+    sound: bool = True
+    countdown_ticks: int = 5
+    heads_up_seconds: int = 0
+    reminders: int = 2
+    interval: int = 30
+    log_sessions: bool = True
+    hooks: tuple = ()
+
+
+DEFAULTS = {key: str(value) for key, value in Settings()._asdict().items() if key != 'hooks'}
 EVENTS = ('started', 'paused', 'resumed', 'extended', 'restarted', 'renamed', 'completed', 'cancelled')
 ACTION_EVENTS = {'pause': 'paused', 'resume': 'resumed', 'extend5': 'extended', 'extend10': 'extended',
                  'restart': 'restarted', 'label': 'renamed'}
@@ -83,7 +94,8 @@ def settings():
         if not set(events) <= set(EVENTS):
             raise ValueError(f'unknown event in [{section}] in {CONFIG}; use: {", ".join(EVENTS)}')
         hooks.append((section[8:], url, frozenset(events)))
-    return seconds, sound, ticks, heads_up, reminders, interval, logging, hooks
+    return Settings(seconds=seconds, sound=sound, countdown_ticks=ticks, heads_up_seconds=heads_up,
+                    reminders=reminders, interval=interval, log_sessions=logging, hooks=tuple(hooks))
 
 
 KETTLE_ART = '''<g fill="currentColor">
@@ -92,7 +104,19 @@ KETTLE_ART = '''<g fill="currentColor">
 </g>'''
 
 
-def notification_app():
+NOTIFICATION_TIMEOUT = 5
+
+
+def notification_command(command, deadline):
+    # First-time setup and delivery share one budget in the timer loop.
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise subprocess.TimeoutExpired(command, NOTIFICATION_TIMEOUT)
+    subprocess.run(command, check=True, timeout=remaining, stdin=subprocess.DEVNULL,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def notification_app(deadline):
     root = Path.home() / 'Library/Application Support/kettyl/notifier-v5'
     app = root / 'kettyl.app'
     if app.is_dir():
@@ -109,7 +133,7 @@ function run() {
     app.includeStandardAdditions = true
     app.displayNotification(args[args.length-1], options)
 }'''
-        subprocess.run(['osacompile', '-l', 'JavaScript', '-o', stage, '-e', script], check=True)
+        notification_command(['osacompile', '-l', 'JavaScript', '-o', stage, '-e', script], deadline)
         contents = stage / 'Contents'
         info = contents / 'Info.plist'
         metadata = plistlib.loads(info.read_bytes())
@@ -126,9 +150,9 @@ function run() {
         # Replace the applet's canonical icon too; leave no stock icon catalog
         # for clients that resolve artwork independently of CFBundleIconFile.
         (contents / 'Resources/Assets.car').unlink(missing_ok=True)
-        subprocess.run(['sips', '-s', 'format', 'icns', svg, '--out',
-                        contents / 'Resources/applet.icns'], check=True, stdout=subprocess.DEVNULL)
-        subprocess.run(['codesign', '--force', '--sign', '-', stage], check=True)
+        notification_command(['sips', '-s', 'format', 'icns', svg, '--out',
+                              contents / 'Resources/applet.icns'], deadline)
+        notification_command(['codesign', '--force', '--sign', '-', stage], deadline)
         try:
             stage.rename(app)
         except OSError:
@@ -138,8 +162,9 @@ function run() {
 
 
 def desktop_notify(message, sound):
+    deadline = time.monotonic() + NOTIFICATION_TIMEOUT
     if sys.platform == 'darwin':
-        command = ['open', '-n', '-W', '-a', notification_app(), '--args',
+        command = ['open', '-n', '-W', '-a', notification_app(deadline), '--args',
                    'sound' if sound else 'silent', message]
     elif sys.platform.startswith('linux'):
         # Notification bodies support markup; labels should always be literal.
@@ -147,8 +172,7 @@ def desktop_notify(message, sound):
                    '--', 'kettyl', escape(message, quote=False)]
     else:
         raise ValueError('desktop notifications require macOS or Linux')
-    # The helper may echo its arguments on error; report failures ourselves.
-    subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    notification_command(command, deadline)
 
 
 MENU_SCRIPT = r'''
@@ -673,9 +697,9 @@ class MenuStatus:
 
     def publish(self, name, deadline, preview, total, paused_left, *, original, elapsed, segment_start):
         if self.active:
-            update = json.dumps(dict(name=name, deadline=deadline, preview=preview, total=total,
-                                     pausedLeft=paused_left, original=original, elapsed=elapsed,
-                                     segmentStart=segment_start)).encode('ascii') + b'\n'
+            update = json.dumps({'name': name, 'deadline': deadline, 'preview': preview, 'total': total,
+                                 'pausedLeft': paused_left, 'original': original, 'elapsed': elapsed,
+                                 'segmentStart': segment_start}).encode('ascii') + b'\n'
             if self.ready:
                 self.send(update)
             else:
@@ -761,9 +785,7 @@ def linux_sound_commands():
             command('complete', 'completion-success', 'dialog-information'))
 
 
-def play_linux_sound(completion=False):
-    cue, alert = linux_sound_commands()
-    command = alert if completion else cue
+def play_sound(command):
     if command:
         try:
             process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -778,9 +800,14 @@ def play_linux_sound(completion=False):
         print('\a', end='', flush=True)
 
 
+def play_linux_sound(completion=False):
+    cue, alert = linux_sound_commands()
+    play_sound(alert if completion else cue)
+
+
 def play_countdown_cue():
     if sys.platform == 'darwin':
-        subprocess.Popen(['/usr/bin/afplay', '/System/Library/Sounds/Pop.aiff'])
+        play_sound(['/usr/bin/afplay', '/System/Library/Sounds/Pop.aiff'])
     elif sys.platform.startswith('linux'):
         play_linux_sound()
     elif sys.stdout.isatty():
@@ -789,7 +816,7 @@ def play_countdown_cue():
 
 def play_heads_up_cue():
     if sys.platform == 'darwin':
-        subprocess.Popen(['/usr/bin/afplay', '-v', '0.4', '/System/Library/Sounds/Tink.aiff'])
+        play_sound(['/usr/bin/afplay', '-v', '0.4', '/System/Library/Sounds/Tink.aiff'])
     else:
         play_countdown_cue()
 
@@ -867,8 +894,44 @@ class Webhooks:
                           f'{terminal_text(reason)}', file=sys.stderr)
 
 
-def run_session(name, started, seconds, preview, sound, reminders, interval, logging, menu, *, hooks=None,
-                color=COLORS[0], session=None, control=None, countdown_ticks=5, heads_up=0):
+def iso_utc(stamp):
+    return datetime.fromtimestamp(stamp, timezone.utc).isoformat()
+
+
+def wait_for_actions(wake_at, interactive, menu, control, done):
+    sources = [sys.stdin] if interactive else []
+    if menu and menu.active:
+        sources.append(menu.process.stdout)
+    if control is not None:
+        sources.append(control)
+    delay = None if wake_at is None else max(0, wake_at - time.monotonic())
+    if not sources:
+        time.sleep(delay)
+        return interactive, []
+    ready, _, _ = select.select(sources, [], [], delay)
+    actions = []
+    if sys.stdin in ready:
+        command = os.read(sys.stdin.fileno(), 4096)
+        if not command:
+            interactive = False
+        elif done:
+            return interactive, [{'action': 'end'}]
+        elif b'p' in command.splitlines():
+            actions.append({'action': 'toggle'})
+    if menu and menu.active and menu.process.stdout in ready:
+        actions.extend(menu.actions())
+    if control in ready:
+        # One byte per signal received; see signal_control.
+        for signum in os.read(control, 64):
+            if signum in END_SIGNALS:
+                actions.append({'action': 'terminate', 'signum': signum})
+            elif signum in CONTROL_SIGNALS:
+                actions.append({'action': CONTROL_SIGNALS[signum]})
+    return interactive, actions
+
+
+def run_session(name, started, cfg, preview, menu, *, hooks=None, color=COLORS[0], session=None, control=None):
+    seconds = cfg.seconds
     segment_start = time.monotonic()
     deadline = segment_start + seconds
     total = seconds
@@ -876,7 +939,7 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
     elapsed = 0.0
     display_offset = 0.0
     completed = ended = None
-    status = next_reminder = previous_left = None
+    next_reminder = previous_left = None
     actions = []
     terminal = sys.stdout.isatty()
     interactive = sys.stdin.isatty()
@@ -886,14 +949,21 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
         nonlocal desktop_enabled
         display = terminal_text(message)
         print(f'\033[7m{display}\033[0m' if terminal else display, flush=True)
-        if sound and sys.platform.startswith('linux'):
+        if cfg.sound and sys.platform.startswith('linux'):
             play_linux_sound(completion=True)
         if desktop_enabled:
             try:
-                desktop_notify(message, sound)
-            except (OSError, subprocess.CalledProcessError) as error:
+                desktop_notify(message, cfg.sound)
+            except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
                 desktop_enabled = False
-                print(f'kettyl: desktop notifications disabled for this session: {terminal_text(str(error))}',
+                # Subprocess exception text includes the command and private session label.
+                if isinstance(error, subprocess.TimeoutExpired):
+                    reason = 'notification helper timed out'
+                elif isinstance(error, subprocess.CalledProcessError):
+                    reason = f'notification helper exited with status {error.returncode}'
+                else:
+                    reason = terminal_text(str(error))
+                print(f'kettyl: desktop notifications disabled for this session: {reason}',
                       file=sys.stderr)
 
     def label():
@@ -915,26 +985,26 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
             else 'running' if running else 'paused'
         active = elapsed + (min(now, deadline) - segment_start if running else 0)
         left = 0 if completed is not None else max(0, deadline - now) if paused_left is None else paused_left
-        iso = lambda stamp: datetime.fromtimestamp(stamp, timezone.utc).isoformat()
-        payload = dict(state=state, name=name, color=color, planned_seconds=seconds,
-                       elapsed_seconds=round(active, 3), remaining_seconds=round(left, 3),
-                       started_at=iso(started), ends_at=iso(time.time() + left) if running else None,
-                       heads_up_seconds=heads_up or None)
+        payload = {'state': state, 'name': name, 'color': color, 'planned_seconds': seconds,
+                   'elapsed_seconds': round(active, 3), 'remaining_seconds': round(left, 3),
+                   'started_at': iso_utc(started), 'ends_at': iso_utc(time.time() + left) if running else None,
+                   'heads_up_seconds': cfg.heads_up_seconds or None}
         if session:
             session.write(payload)
         if hooks:
             hooks.emit(event, payload)
 
+    # A rejected detached registration is not a started session.
+    emit('started')
     try:
         publish()
-        emit('started')
         if interactive:
             print('Type p and press Enter to pause or resume.', flush=True)
         while True:
             now = time.monotonic()
             if completed is None and paused_left is None and now >= deadline:
                 elapsed += deadline - segment_start
-                completed, ended, status = now, time.time(), 'completed'
+                completed, ended = now, time.time()
                 next_reminder = 1
                 preview = f'{label()} — complete'
                 if terminal and previous_left is not None:
@@ -943,7 +1013,7 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
                 publish()
                 emit('completed')
                 notify(f'{label()} complete.')
-                if interactive and (reminders or (menu and menu.visible)):
+                if interactive and (cfg.reminders or (menu and menu.visible)):
                     print('Press Enter to dismiss reminders.', flush=True)
 
             redraw = False
@@ -959,9 +1029,6 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
                     action = 'pause' if paused_left is None else 'resume'
                 if action == 'end':
                     if completed is None:
-                        if paused_left is None:
-                            elapsed += now - segment_start
-                        ended, status = time.time(), 'cancelled'
                         print(('\r\033[K' if terminal else '') + 'Timer ended.', flush=True)
                     return
                 if action == 'label':
@@ -992,7 +1059,7 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
                             deadline += extension
                         else:
                             paused_left += extension
-                    completed = ended = status = previous_left = None
+                    completed = ended = previous_left = None
                 else:
                     continue
 
@@ -1007,16 +1074,16 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
                     print(('\r\033[K' if terminal else '') + terminal_text(preview), flush=True)
                 publish()
                 emit(ACTION_EVENTS[action])
-            actions = []
+            actions.clear()
 
             if paused_left is not None:
                 wake_at = None
             elif completed is None:
                 left = max(1, math.ceil(deadline - now))
-                if left != previous_left and sound:
-                    if left <= countdown_ticks:
+                if left != previous_left and cfg.sound:
+                    if left <= cfg.countdown_ticks:
                         play_countdown_cue()
-                    elif previous_left is not None and previous_left > heads_up >= left:
+                    elif previous_left is not None and previous_left > cfg.heads_up_seconds >= left:
                         # Only on counting down through the mark: not at the start of a
                         # short timer, nor again when resuming below it.
                         play_heads_up_cue()
@@ -1025,54 +1092,27 @@ def run_session(name, started, seconds, preview, sound, reminders, interval, log
                 previous_left = left
                 wake_at = deadline - (left - 1)
             else:
-                reminder_at = completed + next_reminder * interval
-                if next_reminder <= reminders and now >= reminder_at:
-                    notify(f'Reminder {next_reminder}/{reminders}: {label()} complete.')
+                reminder_at = completed + next_reminder * cfg.interval
+                if next_reminder <= cfg.reminders and now >= reminder_at:
+                    notify(f'Reminder {next_reminder}/{cfg.reminders}: {label()} complete.')
                     next_reminder += 1
                     continue
                 hold = 30 if menu and menu.visible else 0
-                close_at = completed + max(hold, reminders * interval)
+                close_at = completed + max(hold, cfg.reminders * cfg.interval)
                 if now >= close_at:
                     return
-                wake_at = min(close_at, reminder_at) if next_reminder <= reminders else close_at
+                wake_at = min(close_at, reminder_at) if next_reminder <= cfg.reminders else close_at
 
-            sources = [sys.stdin] if interactive else []
-            if menu and menu.active:
-                sources.append(menu.process.stdout)
-            if control is not None:
-                sources.append(control)
-            delay = None if wake_at is None else max(0, wake_at - time.monotonic())
-            if not sources:
-                time.sleep(delay)
-                continue
-            ready, _, _ = select.select(sources, [], [], delay)
-            if sys.stdin in ready:
-                command = os.read(sys.stdin.fileno(), 4096)
-                if not command:
-                    interactive = False
-                elif completed is not None:
-                    return
-                elif b'p' in command.splitlines():
-                    actions.append({'action': 'toggle'})
-            if menu and menu.active and menu.process.stdout in ready:
-                actions.extend(menu.actions())
-            if control in ready:
-                # One byte per signal received; see signal_control.
-                for signum in os.read(control, 64):
-                    if signum in END_SIGNALS:
-                        actions.append({'action': 'terminate', 'signum': signum})
-                    elif signum in CONTROL_SIGNALS:
-                        actions.append({'action': CONTROL_SIGNALS[signum]})
-    except KeyboardInterrupt:
+            interactive, actions = wait_for_actions(wake_at, interactive, menu, control, completed is not None)
+    finally:
+        # End, signals and unexpected exceptions all close the same active segment.
         if completed is None:
             if paused_left is None:
                 elapsed += min(time.monotonic(), deadline) - segment_start
-            ended, status = time.time(), 'cancelled'
-        raise
-    finally:
-        if logging and status is not None:
-            log_session(name, started, ended, seconds, elapsed, status)
-        if status == 'cancelled':
+            ended = time.time()
+        if cfg.log_sessions:
+            log_session(name, started, ended, seconds, elapsed, 'cancelled' if completed is None else 'completed')
+        if completed is None:
             emit('cancelled')
 
 
@@ -1089,7 +1129,7 @@ def state_dir():
 
 def process_identity(pid):
     result = subprocess.run(['ps', '-ww', '-p', str(pid), '-o', 'stat=', '-o', 'lstart=', '-o', 'command='],
-                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            check=False, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                             env=dict(os.environ, LC_ALL='C', TZ='UTC'))
     output = result.stdout.split(None, 1)
     if not result.returncode and len(output) == 2:
@@ -1152,7 +1192,11 @@ class SessionFile:
 def running_sessions(selector=None):
     now = time.time()
     sessions = []
-    for path in (state_dir() / 'running').glob('*.json'):
+    directory = state_dir() / 'running'
+    # An expired id must never fall back to another timer's numeric label prefix.
+    by_id = selector is not None and selector.isascii() and selector.isdecimal()
+    paths = (directory / f'{selector}.json',) if by_id else directory.glob('*.json')
+    for path in paths:
         try:
             with path.open() as f:
                 record = json.load(f)
@@ -1170,7 +1214,7 @@ def running_sessions(selector=None):
                 record['remaining_seconds'] = round(record['remaining_seconds'] - gone, 3)
                 record['elapsed_seconds'] = round(record['elapsed_seconds'] + gone, 3)
             del record['updated_at']
-            if selector == str(pid):
+            if by_id:
                 return [record]
             if selector is None or (record['name'] or '').startswith(selector):
                 sessions.append(record)
@@ -1216,6 +1260,15 @@ class Parser(argparse.ArgumentParser):
         super().error(terminal_text(message))
 
 
+def print_session(record, as_json):
+    if as_json:
+        del record['identity']
+        record.pop('updated_at', None)
+        print(json.dumps(record))
+    else:
+        print(describe_session(record))
+
+
 def manage(command, argv):
     cli = Parser(prog=f'kettyl {command}', description={
         'status': 'List running timers; exits 1 when there are none',
@@ -1223,15 +1276,15 @@ def manage(command, argv):
         'resume': 'Resume a paused timer',
         'stop': 'End a running timer; it is recorded like Ctrl-C'}[command])
     cli.add_argument('--version', action='version', version=f'kettyl {__version__}')
-    cli.add_argument('timer', nargs='?', help='timer id, or the start of its session label')
-    if command == 'status':
-        cli.add_argument('--json', action='store_true', help='print one JSON object per timer')
+    cli.add_argument('timer', nargs='?', help='numeric timer id, or a non-numeric session label prefix')
+    cli.add_argument('--json', action='store_true', help='print one JSON object per result')
     args = cli.parse_args(argv)
+    if args.timer == '':
+        cli.error('timer id or label prefix cannot be empty')
     sessions = running_sessions(args.timer)
     if command == 'status':
         for record in sessions:
-            del record['identity']
-            print(json.dumps(record) if args.json else describe_session(record))
+            print_session(record, args.json)
         if not sessions and not args.json:
             print('No timers running.' if args.timer is None else 'No matching timer running.')
         return 0 if sessions else 1
@@ -1259,11 +1312,14 @@ def manage(command, argv):
             current = {}
         if current.get('identity') != identity:
             if wanted is None:
-                print(f'Stopped timer {pid}: {terminal_text(record["name"] or "Focus session")}')
+                if args.json:
+                    print(json.dumps({'id': pid, 'name': record['name'], 'stopped': True}))
+                else:
+                    print(f'Stopped timer {pid}: {terminal_text(record["name"] or "Focus session")}')
                 return
             break
         if wanted is not None and current['state'] == wanted:
-            print(describe_session(current))
+            print_session(current, args.json)
             return
         if (wanted is not None and current['state'] == 'completed') or time.monotonic() > give_up:
             break
@@ -1293,18 +1349,23 @@ def detach(seconds, name, no_menu):
         if ready == b'0':
             print(f'kettyl: status and timer controls unavailable for timer {process.pid}; see {terminal_text(str(log))}',
                   file=sys.stderr)
-        return process.pid
+        return process.pid, ready == b'1'
     finally:
         os.close(reader)
 
 
 def main():
-    if sys.argv[1:2] in (['status'], ['pause'], ['resume'], ['stop']):
-        return manage(sys.argv[1], sys.argv[2:])
+    command = sys.argv[1] if len(sys.argv) > 1 else None
+    if command in ('status', 'pause', 'resume', 'stop'):
+        return manage(command, sys.argv[2:])
 
-    cli = Parser(description='Focus timer', epilog='Other commands: kettyl status [timer] [--json], '
-                 'kettyl pause [timer], kettyl resume [timer], kettyl stop [timer]. '
-                 f'Configuration: {terminal_text(str(CONFIG))}')
+    start = command == 'start'
+    cli = Parser(prog='kettyl start' if start else 'kettyl',
+                 description='Start a focus timer in the background and return.' if start else
+                             'Run a focus timer in the foreground. Use kettyl start to run in the background.',
+                 epilog='Other commands: kettyl {status,pause,resume,stop} [timer] [--json]. '
+                        f'Configuration: {terminal_text(str(CONFIG))}')
+
     def duration(value):
         units = {'s': 1, 'm': 60, 'h': 3600}
         suffix = value[-1:].lower()
@@ -1318,12 +1379,20 @@ def main():
     cli.add_argument('name', nargs='?', help='session label, e.g. "Review PR"')
     cli.add_argument('--version', action='version', version=f'kettyl {__version__}')
     cli.add_argument('--no-menu', action='store_true', help='disable the menu bar or panel timer')
-    cli.add_argument('--detach', action='store_true',
-                     help='run in the background and return; manage it with the other commands')
-    cli.add_argument('--detached-ready-fd', type=int, help=argparse.SUPPRESS)
-    args = cli.parse_args()
-    default, sound, ticks, heads_up, reminders, interval, logging, hooks = settings()
-    seconds = default if args.seconds is None else args.seconds
+    if start:
+        cli.set_defaults(detach=True)
+    else:
+        cli.add_argument('--detach', action='store_true', help='run in the background, like kettyl start')
+        cli.add_argument('--detached-ready-fd', type=int, help=argparse.SUPPRESS)
+    cli.add_argument('--json', action='store_true', help='print a JSON startup receipt' if start else
+                     'with --detach, print a JSON startup receipt')
+    args = cli.parse_args(sys.argv[2:] if start else sys.argv[1:])
+    if args.json and not args.detach:
+        cli.error('--json requires kettyl start or --detach when starting a timer')
+    cfg = settings()
+    if args.seconds is not None:
+        cfg = cfg._replace(seconds=args.seconds)
+    seconds = cfg.seconds
     started = time.time()
     name = (args.name or '').strip() or None
     try:
@@ -1331,19 +1400,21 @@ def main():
     except (ValueError, OverflowError, OSError):
         cli.error('duration exceeds the supported finish date')
     if args.detach:
-        pid = detach(seconds, name, args.no_menu)
-        print(f'Started timer {pid}: {terminal_text(preview)} ({seconds}s)', flush=True)
+        pid, available = detach(seconds, name, args.no_menu)
+        if args.json:
+            print(json.dumps({'id': pid, 'name': name, 'planned_seconds': seconds, 'controls_available': available}))
+        else:
+            print(f'Started timer {pid}: {terminal_text(preview)} ({seconds}s)', flush=True)
         return
     print(f'{terminal_text(preview)} ({seconds}s)', flush=True)
-    webhooks = Webhooks(hooks) if hooks else None
+    webhooks = Webhooks(cfg.hooks) if cfg.hooks else None
     color = random.choice(COLORS)
     session = SessionFile(args.detached_ready_fd)
     with signal_control() as control:
         try:
             with menu_status(not args.no_menu, color) as menu:
-                run_session(name, started, seconds, preview, sound, reminders, interval, logging, menu,
-                            hooks=webhooks, color=color, session=session, control=control,
-                            countdown_ticks=ticks, heads_up=heads_up)
+                run_session(name, started, cfg, preview, menu, hooks=webhooks, color=color,
+                            session=session, control=control)
         finally:
             if webhooks:
                 webhooks.close()
@@ -1352,9 +1423,8 @@ def main():
 
 def log_session(name, started, ended, seconds, elapsed, status):
     root = state_dir()
-    record = dict(name=name, status=status, planned_seconds=seconds, elapsed_seconds=round(elapsed, 3),
-                  started_at=datetime.fromtimestamp(started, timezone.utc).isoformat(),
-                  ended_at=datetime.fromtimestamp(ended, timezone.utc).isoformat())
+    record = {'name': name, 'status': status, 'planned_seconds': seconds, 'elapsed_seconds': round(elapsed, 3),
+              'started_at': iso_utc(started), 'ended_at': iso_utc(ended)}
     try:
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         with open(root / 'sessions.jsonl', 'ab', opener=lambda p, f: os.open(p, f, 0o600)) as f:
