@@ -9,6 +9,10 @@ From the repository root, try a short countdown and run the regression tests. No
 python3 -m unittest -v
 ```
 
+## Demo updates
+
+Keep the existing README demo unless the workflow changes. For new recordings, link to a hosted video or GIF rather than committing another large binary to Git history.
+
 ## Report a notification bug
 
 Include your OS and Python versions, the command, relevant timer settings and any terminal warning. Replace private labels and omit webhook URLs.
