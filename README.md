@@ -51,7 +51,9 @@ You can also ask, “Which task on my list could I finish in 15 minutes?” or �
 **For agents:** Check `command -v kettyl` and `~/.local/bin/kettyl` before [installing](docs/installation.md). Use `kettyl --detach` so the tool call returns immediately. Save the ID printed at launch and check `kettyl status --json` before acting on it. Each timer gets one line of JSON; exit code 1 with no output means no timers. Never reuse IDs across sessions or retry a launch just because the timer isn’t listed.
 
 <details>
-<summary>Unreleased: JSON startup and controls from the current checkout</summary>
+<summary>Unreleased: extend a timer and use JSON controls from the current checkout</summary>
+
+Add time with `./kettyl extend 5m` or target a specific timer with `./kettyl extend 30s 48213`. Paused timers stay paused. At **Done**, the added time starts a new countdown in the same session. Use a positive duration and a timer started with the updated executable.
 
 The v0.1.0 release supports `--detach` and `status --json`. In the current checkout, `./kettyl start` also runs in the background and can return a JSON receipt:
 
@@ -65,12 +67,13 @@ Use the returned `id` in place of `48213` below. If `controls_available` is fals
 ```sh
 ./kettyl status --json 48213
 ./kettyl pause --json 48213
+./kettyl extend 5m 48213 --json
 ./kettyl resume --json 48213
 ./kettyl stop --json 48213
 # {"id": 48213, "name": "Review PR", "stopped": true}
 ```
 
-`pause` and `resume` return the updated status. They fail if the timer is already in the requested state or at **Done**. `stop` confirms closure, not whether the session completed or was cancelled. Errors go to stderr with a nonzero exit code.
+`pause`, `extend` and `resume` return the updated status. If an extension isn’t confirmed, check `status` before retrying to avoid adding time twice. `pause` and `resume` fail if the timer is already in the requested state or at **Done**. `stop` confirms closure, not whether the session completed or was cancelled. Errors go to stderr with a nonzero exit code.
 
 IDs are process IDs. In this checkout, digits only match IDs, never label prefixes. For numeric labels, list timers first and use the returned ID.
 

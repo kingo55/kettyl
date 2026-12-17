@@ -269,7 +269,7 @@ class LinuxMenuTests(unittest.TestCase):
 
     def test_ready_helper_can_pause_resume_extend_and_dismiss(self):
         elapsed, states, _, stderr, record = self.exercise_session(
-            [(0.5, 'ready'), (1, 'toggle'), (2, 'toggle'), (3, 'extend5'), (305, 'end')])
+            [(0.5, 'ready'), (1, 'toggle'), (2, 'toggle'), (3, {'action': 'extend', 'seconds': 300}), (305, 'end')])
         self.assertEqual(elapsed, 305)
         self.assertEqual(stderr, '')
         self.assertEqual([(s['name'], s['deadline'], s['pausedLeft']) for s in states],
@@ -280,7 +280,7 @@ class LinuxMenuTests(unittest.TestCase):
 
     def test_extend_after_done_with_late_menu_readiness_logs_one_session(self):
         _, states, _, _, record = self.exercise_session(
-            [(1501, 'ready'), (1510, 'extend5'), (1812, 'end')],
+            [(1501, 'ready'), (1510, {'action': 'extend', 'seconds': 300}), (1812, 'end')],
             seconds=1500, reminders=1, completions=2)
         self.assertEqual([(s['deadline'], s['elapsed']) for s in states],
                          [(None, 1500), (1810, 1500), (None, 1800)])
@@ -292,14 +292,15 @@ class LinuxMenuTests(unittest.TestCase):
 
     def test_repeated_extensions_count_only_active_time_when_cancelled(self):
         _, states, _, _, record = self.exercise_session(
-            [(1, 'ready'), (5, 'extend5'), (310, 'extend10'), (316, 'end')], completions=2)
+            [(1, 'ready'), (5, {'action': 'extend', 'seconds': 300}),
+             (310, {'action': 'extend', 'seconds': 600}), (316, 'end')], completions=2)
         self.assertEqual([(s['deadline'], s['elapsed']) for s in states],
                          [(3, 0), (None, 3), (305, 3), (None, 303), (910, 303)])
         self.assertEqual((record['status'], record['elapsed_seconds']), ('cancelled', 309))
 
     def test_restart_resets_display_but_not_history_or_later_extensions(self):
         _, states, _, _, record = self.exercise_session(
-            [(0.5, 'ready'), (2, 'restart'), (6, 'extend5'), (307, None)], completions=2)
+            [(0.5, 'ready'), (2, 'restart'), (6, {'action': 'extend', 'seconds': 300}), (307, None)], completions=2)
         self.assertEqual([(s['deadline'], s['elapsed']) for s in states],
                          [(3, 0), (5, 0), (None, 3), (306, 3), (None, 303)])
         self.assertEqual((record['status'], record['elapsed_seconds']), ('completed', 305))
@@ -315,7 +316,8 @@ class LinuxMenuTests(unittest.TestCase):
         for at, done_first in ((2.75, False), (3, True), (3.25, True)):
             with self.subTest(at=at):
                 _, states, _, _, record = self.exercise_session(
-                    [(0.5, 'ready'), (at, 'extend5'), (304, 'end')], completions=1 + done_first)
+                    [(0.5, 'ready'), (at, {'action': 'extend', 'seconds': 300}), (304, 'end')],
+                    completions=1 + done_first)
                 self.assertEqual(states[-2]['deadline'], max(3, at) + 300)
                 self.assertEqual(states[-2]['elapsed'], 3 if done_first else 0)
                 self.assertEqual(record['elapsed_seconds'], 303)
@@ -388,7 +390,7 @@ class NotificationFailureTests(unittest.TestCase):
                 clock = stack.enter_context(patch.object(kettyl.time, 'monotonic', return_value=0))
                 menu = Mock(active=True)
                 # Extend after the first reminder; dismiss just after the extension finishes.
-                events = [(2, {'action': 'extend5'}), (304, {'action': 'end'})]
+                events = [(2, {'action': 'extend', 'seconds': 300}), (304, {'action': 'end'})]
                 schedule_menu(stack, clock, menu, events)
                 cfg = kettyl.Settings(seconds=0, sound=False, reminders=1, interval=1)
                 kettyl.run_session('Tea', 0, cfg, 'Tea', menu)
@@ -448,7 +450,8 @@ class PauseTests(unittest.TestCase):
                 extension = 300 if extend else 0
                 events = [(6.5, {'action': 'pause'})]
                 if extend:
-                    events.extend([(50, {'action': 'extend5'}), (75, {'action': 'label', 'name': 'Coffee'})])
+                    events.extend([(50, {'action': 'extend', 'seconds': 300}),
+                                   (75, {'action': 'label', 'name': 'Coffee'})])
                 if resume:
                     events.append((100, {'action': 'resume'}))
                 events.append((104 + extension if resume else 100, {'action': 'end'}))
@@ -568,6 +571,16 @@ class DetachTests(unittest.TestCase):
                 self.assertIn(f'{pids[0]}  running  ', run('resume', str(pids[0])).stdout)
                 self.assertEqual(run('resume', '#7').returncode, 1)
 
+                ambiguous = run('extend', '5m')
+                self.assertEqual(ambiguous.returncode, 1)
+                self.assertIn('several timers match', ambiguous.stderr)
+                extended = run('extend', '5m', '#7')
+                self.assertEqual(extended.returncode, 0, extended.stderr)
+                self.assertIn(f'{pids[0]}  running  ', extended.stdout)
+                first, second = status()
+                self.assertAlmostEqual(first['elapsed_seconds'] + first['remaining_seconds'], 360, places=2)
+                self.assertAlmostEqual(second['elapsed_seconds'] + second['remaining_seconds'], 60, places=2)
+
                 ambiguous = run('stop')
                 self.assertEqual(ambiguous.returncode, 1)
                 first_pid, second_pid = pids
@@ -626,6 +639,38 @@ class DetachTests(unittest.TestCase):
                 self.assertEqual((error.returncode, error.stdout), (1, ''))
             finally:
                 run('stop')
+
+    def test_extend_paused_timer_preserves_progress_and_targets_the_same_session(self):
+        with TemporaryDirectory() as tmp:
+            env = dict(os.environ, XDG_STATE_HOME=tmp, XDG_CONFIG_HOME=tmp)
+
+            def run(*args):
+                return subprocess.run([sys.executable, kettyl.__file__, *args], env=env, check=False,
+                                      capture_output=True, text=True, timeout=10)
+
+            start = run('start', '--no-menu', '60', 'Tea', '--json')
+            self.assertEqual(start.returncode, 0, start.stderr)
+            pid = str(json.loads(start.stdout)['id'])
+            try:
+                paused = json.loads(run('pause', pid, '--json').stdout)
+                for value in ('0', '0s', '-1', '1.5m', '5x', '999999999999h'):
+                    with self.subTest(duration=value):
+                        failure = run('extend', value, '--json')
+                        self.assertEqual((failure.returncode, failure.stdout), (2, ''))
+                self.assertEqual(json.loads(run('status', '--json').stdout), paused)
+                added = 0
+                for args, seconds in ((('30s',), 30), (('1h', pid), 3600), (('15', 'Te'), 15)):
+                    result = run('extend', '--json', *args)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    added += seconds
+                    updated = json.loads(result.stdout)
+                    self.assertEqual(updated, dict(paused, remaining_seconds=round(paused['remaining_seconds'] + added, 3)))
+                self.assertEqual(json.loads(run('status', '--json', pid).stdout), updated)
+            finally:
+                run('stop', pid)
+            self.assertEqual(run('extend', '1m', pid).returncode, 1)
+            record, = map(json.loads, (Path(tmp) / 'kettyl/sessions.jsonl').read_text().splitlines())
+            self.assertEqual((record['planned_seconds'], record['elapsed_seconds']), (60, paused['elapsed_seconds']))
 
     def test_detach_fails_if_timer_cannot_register(self):
         with TemporaryDirectory() as tmp:
@@ -902,6 +947,15 @@ class WebhookTests(unittest.TestCase):
                           for body in posts],
                          [('running', 0.0, 10.0, False), ('paused', 4.0, 6.0, True), ('running', 4.0, 6.0, False),
                           ('cancelled', 6.0, 4.0, True)])
+
+    def test_extend_at_done_reopens_session_and_reports_new_deadline(self):
+        posts = self.run_scripted([(12, {'action': 'extend', 'seconds': 17}), (14, {'action': 'end'})])
+        self.assertEqual([p['event'] for p in posts], ['started', 'completed', 'extended', 'cancelled'])
+        extended = posts[2]
+        self.assertEqual((extended['state'], extended['planned_seconds'], extended['elapsed_seconds'],
+                          extended['remaining_seconds']), ('running', 10, 10, 17))
+        self.assertIsNotNone(extended['ends_at'])
+        self.assertEqual(posts[-1]['elapsed_seconds'], 12)
 
     def test_color_is_in_payloads_and_follows_label_actions(self):
         posts = self.run_scripted([(1, {'action': 'label', 'name': 'Tea', 'color': 'teal'}),

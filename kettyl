@@ -13,6 +13,7 @@ import re
 import select
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -42,7 +43,7 @@ class Settings(NamedTuple):
 
 DEFAULTS = {key: str(value) for key, value in Settings()._asdict().items() if key != 'hooks'}
 EVENTS = ('started', 'paused', 'resumed', 'extended', 'restarted', 'renamed', 'completed', 'cancelled')
-ACTION_EVENTS = {'pause': 'paused', 'resume': 'resumed', 'extend5': 'extended', 'extend10': 'extended',
+ACTION_EVENTS = {'pause': 'paused', 'resume': 'resumed', 'extend': 'extended',
                  'restart': 'restarted', 'label': 'renamed'}
 # Timer colors in the order of `colors` in MENU_SCRIPT (the macOS helper receives an index into it).
 COLORS = ('blue', 'green', 'orange', 'purple', 'pink', 'teal')
@@ -252,8 +253,9 @@ function run(args) {
         info.setAccessibilityLabel('Edit session: ' + name)
     }
 
-    function send(action, name, color) {
-        output.writeData($(JSON.stringify({action, name, color}) + '\n').dataUsingEncoding($.NSUTF8StringEncoding))
+    function send(action, data) {
+        const message = JSON.stringify(Object.assign({action}, data)) + '\n'
+        output.writeData($(message).dataUsingEncoding($.NSUTF8StringEncoding))
     }
 
     function clock(seconds) {
@@ -414,8 +416,8 @@ function run(args) {
             }},
             'pause:': {types: ['void', ['id']], implementation: () =>
                 send(state.pausedLeft === null ? 'pause' : 'resume')},
-            'extendFive:': {types: ['void', ['id']], implementation: () => send('extend5')},
-            'extendTen:': {types: ['void', ['id']], implementation: () => send('extend10')},
+            'extendFive:': {types: ['void', ['id']], implementation: () => send('extend', {seconds: 300})},
+            'extendTen:': {types: ['void', ['id']], implementation: () => send('extend', {seconds: 600})},
             'confirmRestart:': {types: ['void', ['id']], implementation: confirmRestart},
             'end:': {types: ['void', ['id']], implementation: () => send('end')},
             'edit:': {types: ['void', ['id']], implementation: editSession},
@@ -427,7 +429,7 @@ function run(args) {
                 lastTitle = null
                 updateSessionTitle()
                 render()
-                send('label', ObjC.unwrap(field.stringValue), colors[colorIndex][0].toLowerCase())
+                send('label', {name: ObjC.unwrap(field.stringValue), color: colors[colorIndex][0].toLowerCase()})
             }},
             'restartAfterMenu:': {types: ['void', ['id']], implementation: () => {
                 target.performSelectorWithObjectAfterDelay('confirmRestart:', null, 0)
@@ -590,10 +592,10 @@ def linux_menu_helper(color):
         indicator.set_title('kettyl')
         menu = Gtk.Menu()
 
-        def item(label, action=None):
+        def item(label, action=None, **data):
             entry = Gtk.MenuItem(label=label)
             if action:
-                entry.connect('activate', lambda _: send(action))
+                entry.connect('activate', lambda _: send(action, **data))
             entry.set_sensitive(False)
             menu.append(entry)
             return entry
@@ -601,7 +603,7 @@ def linux_menu_helper(color):
         name = item('Focus session')
         timing = item('Starting…')
         pause = item('Pause Timer', 'toggle')
-        extend = item('Add 5 Minutes', 'extend5')
+        extend = item('Add 5 Minutes', 'extend', seconds=300)
         end = item('End Session', 'end')
         menu.show_all()
         indicator.set_menu(menu)
@@ -898,12 +900,14 @@ def iso_utc(stamp):
     return datetime.fromtimestamp(stamp, timezone.utc).isoformat()
 
 
-def wait_for_actions(wake_at, interactive, menu, control, done):
+def wait_for_actions(wake_at, interactive, menu, control, done, listener):
     sources = [sys.stdin] if interactive else []
     if menu and menu.active:
         sources.append(menu.process.stdout)
     if control is not None:
         sources.append(control)
+    if listener is not None:
+        sources.append(listener)
     delay = None if wake_at is None else max(0, wake_at - time.monotonic())
     if not sources:
         time.sleep(delay)
@@ -927,6 +931,8 @@ def wait_for_actions(wake_at, interactive, menu, control, done):
                 actions.append({'action': 'terminate', 'signum': signum})
             elif signum in CONTROL_SIGNALS:
                 actions.append({'action': CONTROL_SIGNALS[signum]})
+    if listener in ready:
+        actions.append({'action': 'extension_request'})
     return interactive, actions
 
 
@@ -976,8 +982,6 @@ class Timer:
             self.pause(now)
         elif action == 'resume' and self.paused:
             self.resume(now)
-        elif action in ('extend5', 'extend10'):
-            self.extend(300 if action == 'extend5' else 600, now)
         elif action == 'restart' and not self.paused:
             self.restart(now)
         else:
@@ -1066,6 +1070,40 @@ def run_session(name, started, cfg, preview, menu, *, hooks=None, color=COLORS[0
             session.write(payload)
         if hooks:
             hooks.emit(event, payload)
+        return payload
+
+    def apply(message, now):
+        nonlocal name, color, previous_left, preview
+        action = message['action']
+        if action == 'toggle':
+            action = 'resume' if timer.paused else 'pause'
+        if action == 'label':
+            name = message['name'].strip() or None
+            if message.get('color') in COLORS:
+                color = message['color']
+        elif action == 'extend':
+            seconds = message['seconds']
+            try:
+                datetime.fromtimestamp(time.time() + timer.remaining(now) + seconds, timezone.utc)
+            except (ValueError, OverflowError, OSError):
+                return {'error': 'duration exceeds the supported finish date'}
+            timer.extend(seconds, now)
+        elif not timer.transition(action, now):
+            return
+
+        if action in ('extend', 'restart'):
+            previous_left = None
+        if timer.paused:
+            minutes, remainder = divmod(math.ceil(timer.paused_left), 60)
+            preview = f'{label()} — Paused · {minutes:02}:{remainder:02} left'
+        elif not timer.done:
+            preview = finish_preview(label(), time.time() + timer.remaining(now))
+        else:
+            preview = f'{label()} — complete'
+        if action in ('pause', 'resume'):
+            print(('\r\033[K' if terminal else '') + terminal_text(preview), flush=True)
+        publish()
+        return emit(ACTION_EVENTS[action])
 
     # A rejected detached registration is not a started session.
     emit('started')
@@ -1097,32 +1135,14 @@ def run_session(name, started, cfg, preview, menu, *, hooks=None, color=COLORS[0
                     continue
                 if action == 'terminate':
                     raise Terminated(message['signum'])
-                if action == 'toggle':
-                    action = 'resume' if timer.paused else 'pause'
                 if action == 'end':
                     if not timer.done:
                         print(('\r\033[K' if terminal else '') + 'Timer ended.', flush=True)
                     return
-                if action == 'label':
-                    name = message['name'].strip() or None
-                    if message.get('color') in COLORS:
-                        color = message['color']
-                elif not timer.transition(action, now):
-                    continue
-                elif action in ('extend5', 'extend10', 'restart'):
-                    previous_left = None
-
-                if timer.paused:
-                    minutes, remainder = divmod(math.ceil(timer.paused_left), 60)
-                    preview = f'{label()} — Paused · {minutes:02}:{remainder:02} left'
-                elif not timer.done:
-                    preview = finish_preview(label(), time.time() + timer.remaining(now))
+                if action == 'extension_request':
+                    session.serve_extension(apply, now)
                 else:
-                    preview = f'{label()} — complete'
-                if action in ('pause', 'resume'):
-                    print(('\r\033[K' if terminal else '') + terminal_text(preview), flush=True)
-                publish()
-                emit(ACTION_EVENTS[action])
+                    apply(message, now)
             actions.clear()
 
             if timer.paused:
@@ -1152,7 +1172,8 @@ def run_session(name, started, cfg, preview, menu, *, hooks=None, color=COLORS[0
                     return
                 wake_at = min(close_at, reminder_at) if next_reminder <= cfg.reminders else close_at
 
-            interactive, actions = wait_for_actions(wake_at, interactive, menu, control, timer.done)
+            interactive, actions = wait_for_actions(wake_at, interactive, menu, control, timer.done,
+                                                    session.listener if session else None)
     finally:
         now = time.monotonic()
         if not timer.done:
@@ -1199,6 +1220,47 @@ class SessionFile:
         self.identity = None
         self.ready = ready
         self.failed = False
+        self.listener = None
+
+    def listen(self):
+        # Signals can't carry a duration. One connection per request pairs each
+        # caller with its own post-extension snapshot, even for concurrent adds.
+        path = self.path.with_suffix('.sock')
+        try:
+            path.unlink(missing_ok=True)
+            self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.listener.bind(str(path))
+            self.listener.listen()
+            self.listener.setblocking(False)
+        except OSError as error:
+            if self.listener:
+                self.listener.close()
+                self.listener = None
+            print(f'kettyl: CLI extensions unavailable: {terminal_text(str(error))}', file=sys.stderr)
+
+    def serve_extension(self, apply, now):
+        try:
+            connection, _ = self.listener.accept()
+        except (BlockingIOError, ConnectionAbortedError):
+            return
+        with connection:
+            connection.settimeout(1)
+            try:
+                with connection.makefile('rb') as stream:
+                    request = stream.readline(128)
+            except OSError:
+                return
+            identity, _, seconds = request.partition(b' ')
+            if identity != self.identity.encode() or not seconds.endswith(b'\n') or not seconds[:-1].isdigit():
+                return
+            amount = int(seconds)
+            if amount <= 0:
+                return
+            result = apply({'action': 'extend', 'seconds': amount}, now)
+            try:
+                connection.sendall(json.dumps(result).encode())
+            except OSError:
+                pass  # A disconnected caller must not interrupt the countdown.
 
     def write(self, payload):
         if self.failed:
@@ -1208,8 +1270,9 @@ class SessionFile:
                 self.identity = process_identity(self.pid)
                 if self.identity is None:
                     raise OSError('could not identify timer process')
-            for folder in (self.path.parent.parent, self.path.parent):
-                folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+                for folder in (self.path.parent.parent, self.path.parent):
+                    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+                self.listen()
             scratch = self.path.with_suffix('.tmp')
             with open(scratch, 'w', opener=lambda p, f: os.open(p, f, 0o600)) as f:
                 json.dump(dict(payload, id=self.pid, identity=self.identity, updated_at=time.time()), f)
@@ -1230,11 +1293,14 @@ class SessionFile:
                 self.ready = None
 
     def remove(self):
+        if self.listener:
+            self.listener.close()
         if self.identity is not None:
-            try:
-                self.path.unlink()
-            except OSError:
-                pass
+            for path in (self.path, self.path.with_suffix('.sock')):
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
 
 def running_sessions(selector=None):
@@ -1255,6 +1321,7 @@ def running_sessions(selector=None):
                 if identity is None or identity != record.get('identity'):
                     # Skip removal if the record was replaced while ps ran.
                     if os.path.samestat(path.stat(), os.fstat(f.fileno())):
+                        path.with_suffix('.sock').unlink(missing_ok=True)
                         path.unlink()
                     continue
             if record['state'] == 'running':
@@ -1310,11 +1377,41 @@ class Parser(argparse.ArgumentParser):
 
 def print_session(record, as_json):
     if as_json:
-        del record['identity']
+        record.pop('identity', None)
         record.pop('updated_at', None)
         print(json.dumps(record))
     else:
         print(describe_session(record))
+
+
+def duration(value):
+    units = {'s': 1, 'm': 60, 'h': 3600}
+    suffix = value[-1:].lower()
+    number = value[:-1] if suffix in units else value
+    if not number.isascii() or not number.isdecimal():
+        raise argparse.ArgumentTypeError('use whole seconds or a duration like 30s, 5m, or 1h')
+    return int(number) * units.get(suffix, 1)
+
+
+def request_extension(record, seconds):
+    pid = record['id']
+    path = state_dir() / 'running' / f'{pid}.sock'
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(15)
+        try:
+            client.connect(str(path))
+        except (FileNotFoundError, ConnectionRefusedError):
+            raise ValueError(f'timer {pid} is closed or does not support CLI extensions') from None
+        client.sendall(f'{record["identity"]} {seconds}\n'.encode())
+        try:
+            with client.makefile('rb') as stream:
+                result = json.load(stream)
+        except (OSError, ValueError):
+            raise ValueError(f'extension not confirmed; check kettyl status {pid} before retrying') from None
+    if 'error' in result:
+        raise ValueError(result['error'])
+    result['id'] = pid
+    return result
 
 
 def manage(command, argv):
@@ -1322,11 +1419,21 @@ def manage(command, argv):
         'status': 'List running timers; exits 1 when there are none',
         'pause': 'Pause a running timer',
         'resume': 'Resume a paused timer',
+        'extend': 'Add time without unpausing. At Done, continue the same session.',
         'stop': 'End a running timer; it is recorded like Ctrl-C'}[command])
     cli.add_argument('--version', action='version', version=f'kettyl {__version__}')
+    if command == 'extend':
+        cli.add_argument('duration', type=duration, help='time to add, e.g. 90, 30s, 5m, or 1h')
     cli.add_argument('timer', nargs='?', help='numeric timer id, or a non-numeric session label prefix')
     cli.add_argument('--json', action='store_true', help='print one JSON object per result')
-    args = cli.parse_args(argv)
+    args = cli.parse_intermixed_args(argv) if command == 'extend' else cli.parse_args(argv)
+    if command == 'extend':
+        if not args.duration:
+            cli.error('extension must be greater than zero')
+        try:
+            datetime.fromtimestamp(time.time() + args.duration, timezone.utc)
+        except (ValueError, OverflowError, OSError):
+            cli.error('duration exceeds the supported finish date')
     if args.timer == '':
         cli.error('timer id or label prefix cannot be empty')
     sessions = running_sessions(args.timer)
@@ -1343,6 +1450,9 @@ def manage(command, argv):
             f'{record["id"]} ({record["name"] or "Focus session"})' for record in sessions))
     record, = sessions
     pid, identity = record['id'], record['identity']
+    if command == 'extend':
+        print_session(request_extension(record, args.duration), args.json)
+        return
     wanted, signum = {'stop': (None, signal.SIGTERM), 'pause': ('paused', signal.SIGUSR1),
                       'resume': ('running', signal.SIGUSR2)}[command]
     if wanted and record['state'] in (wanted, 'completed'):
@@ -1404,7 +1514,7 @@ def detach(seconds, name, no_menu):
 
 def main():
     command = sys.argv[1] if len(sys.argv) > 1 else None
-    if command in ('status', 'pause', 'resume', 'stop'):
+    if command in ('status', 'pause', 'resume', 'extend', 'stop'):
         return manage(command, sys.argv[2:])
 
     start = command == 'start'
@@ -1412,15 +1522,8 @@ def main():
                  description='Start a focus timer in the background and return.' if start else
                              'Run a focus timer in the foreground. Use kettyl start to run in the background.',
                  epilog='Other commands: kettyl {status,pause,resume,stop} [timer] [--json]. '
+                        'kettyl extend duration [timer] [--json]. '
                         f'Configuration: {terminal_text(str(CONFIG))}')
-
-    def duration(value):
-        units = {'s': 1, 'm': 60, 'h': 3600}
-        suffix = value[-1:].lower()
-        number = value[:-1] if suffix in units else value
-        if not number.isascii() or not number.isdecimal():
-            raise argparse.ArgumentTypeError('use whole seconds or a duration like 30s, 5m, or 1h')
-        return int(number) * units.get(suffix, 1)
 
     cli.add_argument('seconds', metavar='duration', type=duration, nargs='?',
                      help='override configured duration, e.g. 90, 30s, 5m, or 1h')

@@ -42,3 +42,5 @@ In the current checkout, unexpected timer errors, `SIGTERM` and `SIGHUP` follow 
 Detached timers use the same settings, menu, reminders, webhooks and history as foreground timers. Messages and warnings go to `detached.log` in the same state directory as `sessions.jsonl`.
 
 `kettyl status`, `pause`, `resume` and `stop` accept a timer ID or the start of a label, for example `kettyl pause "Review"`. Use an ID when labels overlap. `kettyl status --json` prints one object per matching timer with an `id` and the [webhook fields](webhooks.md#request-body) except `event`.
+
+In the current checkout, `kettyl extend 5m "Review"` adds five minutes to the matching foreground or background timer. It preserves the original planned duration, elapsed time and pause state. Add `--json` for the updated status. An extension from **Done** works only while the session is still open.

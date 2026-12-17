@@ -9,6 +9,7 @@ All notable changes to kettyl are documented here. The format follows
 
 - `kettyl start` launches a background timer. Running `kettyl` without a command still keeps the timer in the foreground.
 - `--json` for detached startup, pause, resume and stop. Startup reports the timer ID and whether controls are available.
+- `kettyl extend 5m [timer]` adds time to a running, paused or still-open completed session. Use `--json` for the updated status.
 
 ### Fixed
 

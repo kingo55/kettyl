@@ -16,7 +16,7 @@ Treat webhook URLs as secrets: they often contain an access ID. Restrict access 
 | --- | --- |
 | `started` | The timer starts. |
 | `paused` / `resumed` | The timer is paused or resumed. |
-| `extended` | Time is added with **Add 5 Minutes / Add 10 Minutes**. |
+| `extended` | Time is added from the kettle menu or with `kettyl extend`. |
 | `restarted` | The timer is restarted at its original duration. |
 | `renamed` | The session name or timer color is edited. |
 | `completed` | Time is up. |
