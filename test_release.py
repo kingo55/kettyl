@@ -14,19 +14,66 @@ ROOT = Path(__file__).resolve().parent
 
 
 class InstallerTests(unittest.TestCase):
+    def install_release(self, home, content, *, digest=None):
+        assets = home / 'latest/download'
+        assets.mkdir(parents=True)
+        (assets / 'kettyl').write_bytes(content)
+        digest = digest or hashlib.sha256(content).hexdigest()
+        (assets / 'SHA256SUMS').write_text(f'{digest}  kettyl\n')
+        env = dict(os.environ, HOME=str(home), KETTYL_RELEASE_URL=home.as_uri(), KETTYL_VERSION='latest')
+        return subprocess.run(['sh'], input=(ROOT / 'install.sh').read_text(), cwd=home, env=env,
+                              capture_output=True, text=True, timeout=5, check=False)
+
+    def test_install_and_upgrade(self):
+        with TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            installed = home / '.local/bin/kettyl'
+            expected = subprocess.check_output([sys.executable, ROOT / 'kettyl', '--version'])
+            first = self.install_release(home, (ROOT / 'kettyl').read_bytes())
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertEqual(subprocess.check_output([installed, '--version']), expected)
+
+            installed.write_bytes(b'previous version')
+            subprocess.run(['sh', ROOT / 'install.sh'], env=dict(os.environ, HOME=tmp),
+                           check=True, capture_output=True, timeout=5)
+            self.assertEqual(subprocess.check_output([installed, '--version']), expected)
+
+    def test_verified_but_broken_release_preserves_existing_install(self):
+        with TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            installed = home / '.local/bin/kettyl'
+            installed.parent.mkdir(parents=True)
+            installed.write_bytes(b'previous version')
+            result = self.install_release(home, b'#!/bin/sh\nexit 1\n')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('startup check', result.stderr)
+            self.assertEqual(installed.read_bytes(), b'previous version')
+
+    def test_missing_or_unsupported_python_preserves_checkout_install(self):
+        with TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            installed = home / '.local/bin/kettyl'
+            installed.parent.mkdir(parents=True)
+            installed.write_bytes(b'previous version')
+            for python in ('missing', 'old'):
+                with self.subTest(python=python):
+                    if python == 'old':
+                        interpreter = home / 'python3'
+                        interpreter.write_text('#!/bin/sh\nexit 1\n')
+                        interpreter.chmod(0o755)
+                    result = subprocess.run(['/bin/sh', ROOT / 'install.sh'], env=dict(os.environ, HOME=tmp, PATH=tmp),
+                                            capture_output=True, text=True, timeout=5, check=False)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('Python 3.8', result.stderr)
+                    self.assertEqual(installed.read_bytes(), b'previous version')
+
     def test_bad_checksum_preserves_existing_install(self):
         with TemporaryDirectory() as tmp:
             home = Path(tmp)
             installed = home / '.local/bin/kettyl'
             installed.parent.mkdir(parents=True)
             installed.write_bytes(b'previous version')
-            assets = home / 'latest/download'
-            assets.mkdir(parents=True)
-            (assets / 'kettyl').write_bytes(b'corrupt download')
-            (assets / 'SHA256SUMS').write_text('0' * 64 + '  kettyl\n')
-            env = dict(os.environ, HOME=tmp, KETTYL_RELEASE_URL=home.as_uri(), KETTYL_VERSION='latest')
-            result = subprocess.run(['sh'], input=(ROOT / 'install.sh').read_text(), cwd=home, env=env,
-                                    capture_output=True, text=True, timeout=5, check=False)
+            result = self.install_release(home, b'corrupt download', digest='0' * 64)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn('SHA-256 checksum mismatch', result.stderr)
             self.assertEqual(installed.read_bytes(), b'previous version')

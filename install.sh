@@ -6,6 +6,9 @@ fail() {
     exit 1
 }
 
+python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' 2>/dev/null ||
+    fail 'Python 3.8 or later is required.'
+
 bin_dir=${HOME:?HOME must be set}/.local/bin
 source=
 # Only a named install.sh can have a checkout sibling. Stdin mode has the shell's $0.
@@ -20,7 +23,17 @@ case ${0##*/} in
         ;;
 esac
 
-if [ -z "$source" ]; then
+# Stage on the destination filesystem so the final rename is atomic.
+mkdir -p "$bin_dir"
+[ ! -d "$bin_dir/kettyl" ] || fail "$bin_dir/kettyl is a directory."
+temp_dir=$(mktemp -d "$bin_dir/.kettyl.XXXXXXXX")
+trap 'rm -rf "$temp_dir"' 0
+trap 'exit 1' HUP INT TERM
+candidate=$temp_dir/kettyl
+
+if [ -n "$source" ]; then
+    /usr/bin/install -m 755 "$source" "$candidate"
+else
     if command -v curl >/dev/null 2>&1; then
         download() { curl -fsSL -o "$2" -- "$1"; }
     elif command -v wget >/dev/null 2>&1; then
@@ -42,20 +55,17 @@ if [ -z "$source" ]; then
         latest) release_url=${release_url%/}/latest/download ;;
         *)      release_url=${release_url%/}/download/v${version#v} ;;
     esac
-    temp_dir=$(mktemp -d)
-    trap 'rm -rf "$temp_dir"' 0
-    trap 'exit 1' HUP INT TERM
-    source=$temp_dir/kettyl
-    download "$release_url/kettyl" "$source" || fail 'could not download kettyl.'
+    download "$release_url/kettyl" "$candidate" || fail 'could not download kettyl.'
     download "$release_url/SHA256SUMS" "$temp_dir/SHA256SUMS" || fail 'could not download SHA256SUMS.'
     expected=$(awk '$2 == "kettyl" || $2 == "*kettyl" {print $1}' "$temp_dir/SHA256SUMS")
     [ -n "$expected" ] || fail 'SHA256SUMS has no checksum for kettyl.'
-    actual=$(checksum < "$source")
+    actual=$(checksum < "$candidate")
     [ "${actual%% *}" = "$expected" ] || fail 'SHA-256 checksum mismatch for kettyl.'
+    chmod 755 "$candidate"
 fi
 
-mkdir -p "$bin_dir"
-/usr/bin/install -m 755 "$source" "$bin_dir/kettyl"
+installed_version=$("$candidate" --version) || fail 'kettyl failed its startup check.'
+mv -f "$candidate" "$bin_dir/kettyl"
 printf 'Installed %s\n' "$bin_dir/kettyl"
 case :${PATH-}: in
     *:"$bin_dir":*) ;;
@@ -65,4 +75,4 @@ To use kettyl by name, add this directory to your PATH:
 HINT
         ;;
 esac
-"$bin_dir/kettyl" --version
+printf '%s\n' "$installed_version"

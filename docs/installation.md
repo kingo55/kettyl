@@ -38,7 +38,7 @@ To install the checkout, run `./install.sh` from the repository root.
 
 ## Find the installed command
 
-Both the release installer and `./install.sh` put `kettyl` in `~/.local/bin` without `sudo` or changes to your shell settings. If the installer prints a `PATH` hint, use `~/.local/bin/kettyl` directly or run this in your current shell:
+Both installers put `kettyl` in `~/.local/bin` without `sudo` or changes to your shell settings. When installing from the current checkout, `./install.sh` checks Python and runs the new command with `--version` before replacing an existing installation. If the installer prints a `PATH` hint, use `~/.local/bin/kettyl` directly or run this in your current shell:
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
