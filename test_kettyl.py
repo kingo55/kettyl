@@ -304,6 +304,13 @@ class LinuxMenuTests(unittest.TestCase):
                          [(3, 0), (5, 0), (None, 3), (306, 3), (None, 303)])
         self.assertEqual((record['status'], record['elapsed_seconds']), ('completed', 305))
 
+    def test_restart_after_done_excludes_wait_and_preserves_prior_activity(self):
+        _, states, _, _, record = self.exercise_session(
+            [(0.5, 'ready'), (1, 'pause'), (2, 'restart'), (4, 'resume'), (9, 'restart'), (10, 'end')])
+        self.assertEqual([(s['deadline'], s['elapsed']) for s in states],
+                         [(3, 0), (3, 1), (6, 1), (None, 3), (12, 0)])
+        self.assertEqual((record['status'], record['elapsed_seconds']), ('cancelled', 4))
+
     def test_extension_at_deadline_banks_the_first_countdown_before_extending(self):
         for at, done_first in ((2.75, False), (3, True), (3.25, True)):
             with self.subTest(at=at):
